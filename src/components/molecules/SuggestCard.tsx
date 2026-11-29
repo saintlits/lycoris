@@ -17,18 +17,6 @@ const SuggestCard = ({ id, active, suggestions, update }: SuggestCardProps) => {
     const sdpRatio = useRecoilValue(sdpRatioState)
     const selectedModel = useRecoilValue(smartVoiceState)
 
-    const obj = (() => {
-        try {
-            return JSON.parse(suggestions) as { [key in "neutral" | "positive" | "negative"]: { content: string, reason: string } }
-        } catch (e) {
-            return null;
-        }
-    })();
-    if (obj === null) {
-        return <div>発話サジェストに失敗しました。</div>
-    }
-    const { neutral, positive, negative } = obj;
-
     const [audio, setAudio] = useState<string | null>(null)
     const [isLoading, setIsLoading] = useState(false)
     const audioRef = useRef<HTMLAudioElement>(null)
@@ -39,6 +27,26 @@ const SuggestCard = ({ id, active, suggestions, update }: SuggestCardProps) => {
             }
         };
     }, [])
+    const parseSuggestions = () => {
+        try {
+            const result = JSON.parse(suggestions);
+            for (const tone of ["neutral", "positive", "negative"]) {
+                if (typeof result?.[tone]?.content !== "string" || typeof result[tone].reason !== "string") {
+                    return null;
+                }
+            }
+            return result as Record<"neutral" | "positive" | "negative", { content: string; reason: string }>;
+        } catch {
+            return null;
+        }
+    };
+    const result = parseSuggestions();
+    if (!result) {
+        return <div role="status">{suggestions.startsWith("AI の応答を取得できませんでした。")
+            ? suggestions : "発話サジェストに失敗しました。"}</div>;
+    }
+    const { neutral, positive, negative } = result;
+
     const synthesize = async (text: string) => {
         if (!text.length) return;
         setIsLoading(true);

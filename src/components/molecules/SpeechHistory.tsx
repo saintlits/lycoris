@@ -76,9 +76,10 @@ const SpeechHistory = (props: SpeechHistoryProps): JSX.Element => {
                                             : <textarea className="w-full w-min-[408px] px-[4px] py-[2px] rounded-lg bg-base-200 focus:outline-none" rows={c.content.split("\n").length < 5 ? 5 : c.content.split("\n").length} defaultValue={c.content} autoFocus
                                                 onFocus={(e) => { e.currentTarget.selectionStart = c.content.length }}
                                                 onKeyDown={(e) => {
-                                                    if (!(e.shiftKey && e.key === 'Enter')) {
+                                                    if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) {
                                                         return
                                                     }
+                                                    e.preventDefault();
                                                     e.currentTarget.blur();
                                                 }}
                                                 onBlur={async (e) => {

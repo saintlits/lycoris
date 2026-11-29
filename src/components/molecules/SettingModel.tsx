@@ -52,9 +52,9 @@ const SettingModel = (): JSX.Element => {
         <div className="flex flex-col gap-2 w-full">
             <p>利用モデル</p>
             <div>
-                <select className="select select-bordered focus:outline-none text-xs w-full" name="setting-model" onChange={change} >
+                <select className="select select-bordered focus:outline-none text-xs w-full" name="setting-model" aria-label="利用モデル" value={settingKey} onChange={change} >
                     {settingModels?.map((model, i) => (
-                        <option key={"setting-model" + i} value={model} selected={model === settingKey}>{model}</option>
+                        <option key={"setting-model" + i} value={model}>{model}</option>
                     ))}
                 </select>
             </div>

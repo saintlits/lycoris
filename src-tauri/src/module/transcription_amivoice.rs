@@ -102,11 +102,16 @@ impl TranscriptionAmivoice {
 
             match reader.spec().sample_format {
                 SampleFormat::Int => {
+                    let bits = reader.spec().bits_per_sample;
                     for sample in reader.samples::<i32>() {
                         match sample {
                             Ok(sample) => {
-                                let scaled_sample = (sample >> 16) as i16;
-                                writer.write_sample(scaled_sample)?;
+                                let scaled_sample = if bits >= 16 {
+                                    sample >> (bits - 16)
+                                } else {
+                                    sample << (16 - bits)
+                                };
+                                writer.write_sample(scaled_sample as i16)?;
                             }
                             Err(e) => {
                                 eprintln!("Error reading sample: {:?}", e);

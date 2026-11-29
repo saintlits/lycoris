@@ -19,14 +19,10 @@ import { tracingState } from '../../store/atoms/tracingState'
 import { tracingNoteState } from '../../store/atoms/tracingNoteState'
 import { RecordPreparingButton } from '../molecules/RecordPreparingButton'
 import { FilterTabs } from '../molecules/FilterTabs'
-import { save } from "@tauri-apps/plugin-dialog";
-import { writeTextFile } from "@tauri-apps/plugin-fs";
-import dayjs from '../../lib/dayjs'
-import { speechFilterState } from '../../store/atoms/speechFilterState'
 import { invoke } from "@tauri-apps/api/core"
-import { settingKeyState } from '../../store/atoms/settingKeyState'
-import { Download } from '../atoms/Download'
 import { ChevronDown } from '../atoms/ChevronDown'
+import { NoteExportMenu } from '../molecules/NoteExportMenu'
+import { chatAvailableState } from '../../store/atoms/chatProvidersState'
 import { toast } from 'react-toastify'
 import { settingSlackSendTraceMessageEnabledState } from '../../store/atoms/settingSlackSendTraceMessageEnabledState'
 import { settingDiscordSendTraceMessageEnabledState } from '../../store/atoms/settingDiscordSendTraceMessageEnabledState'
@@ -46,7 +42,6 @@ import { emotionWithNoteState } from '../../store/atoms/emotionWithNoteState'
 import { modelKushinadaDownloadedState } from '../../store/atoms/modelKushinadaDownloadedState'
 
 const NoteMain = (): JSX.Element => {
-    const filterTarget = useRecoilValue(speechFilterState);
     const transcriptionAccuracy = useRecoilValue(transcriptionAccuracyState)
     const [partialText, setPartialText] = useState<string | null>(null)
     const [partialTextDesktop, setPartialTextDesktop] = useState<string | null>(null)
@@ -58,7 +53,7 @@ const NoteMain = (): JSX.Element => {
     const isRecording = useRecoilValue(recordState);
     const [editTitle, setEditTitle] = useState(false);
     const isTracing = useRecoilValue(tracingState);
-    const settingKeyOpenai = useRecoilValue(settingKeyState("settingKeyOpenai"));
+    const chatAvailable = useRecoilValue(chatAvailableState);
     const slackSendTraceMessageEnabled = useRecoilValue(settingSlackSendTraceMessageEnabledState);
     const discordSendTraceMessageEnabled = useRecoilValue(settingDiscordSendTraceMessageEnabledState);
     const bottomRef = useRef<HTMLDivElement>(null);
@@ -159,10 +154,7 @@ const NoteMain = (): JSX.Element => {
         const unlistenFinalTextConverted = listen('finalTextConverted', event => {
             const { id, content } = event.payload as { id: number, content: string }
             setHistories(prev => {
-                if (settingKeyOpenai !== "" && prev.some(h => h.speech_type === "action" && !h.content_2)) {
-                    invoke('execute_action_command', { noteId: recordingNote || tracingNote });
-                }
-                if (settingKeyOpenai !== "" && transcriptionAccuracy !== "off" && selectedAgent.length > 0) {
+                if (chatAvailable && transcriptionAccuracy !== "off" && selectedAgent.length > 0) {
                     invoke('execute_agent_command', { noteId: recordingNote || tracingNote, agents: selectedAgent });
                 }
                 return prev.map(p => {
@@ -233,6 +225,7 @@ const NoteMain = (): JSX.Element => {
     useEffect(() => {
         const unlistenScreenshotTaken = listen('screenshotTaken', event => {
             const current = event.payload as SpeechHistoryType
+            if (current.note_id !== selectedNote!.note_id) return;
             setHistories(prev => {
                 return [...prev, current]
             })
@@ -407,83 +400,13 @@ const NoteMain = (): JSX.Element => {
                         group-hover:visible absolute text-center z-10" style={{ top: (agentIdsWithNote.length > 0 || selectedAgent.length > 0) ? "194px" : "158px" }}>感情分析
                         </div>
                     </div>}
-                    <div className="flex group mr-4">
-                        <button className="text-slate-500 hover:text-slate-800" onClick={async () => {
-                            const typeMapper = (speech_type: string) => {
-                                switch (speech_type) {
-                                    case "speech":
-                                        return "発言";
-                                    case "memo":
-                                        return "メモ";
-                                    case "screenshot":
-                                        return "スクリーンショット";
-                                    case "action":
-                                        return "アクション";
-                                    default:
-                                        return "不明";
-                                }
-                            }
-                            const filterHistory = (speech_type: string) => {
-                                if (filterTarget === "speech") {
-                                    if (speech_type === "speech") {
-                                        return true;
-                                    }
-                                    return false;
-                                } else if (filterTarget === "memo") {
-                                    if (speech_type === "memo") {
-                                        return true;
-                                    }
-                                    return false;
-                                } else if (filterTarget === "screenshot") {
-                                    if (speech_type === "screenshot") {
-                                        return true;
-                                    }
-                                    return false;
-                                } else if (filterTarget === "action") {
-                                    if (speech_type === "action") {
-                                        return true;
-                                    }
-                                    return false;
-                                }
-                                return true;
-                            }
-                            const csvSuffix = (() => {
-                                switch (filterTarget) {
-                                    case null:
-                                        return "all";
-                                    case "speech":
-                                        return "speech";
-                                    case "memo":
-                                        return "memo";
-                                    case "screenshot":
-                                        return "screenshot";
-                                    case "action":
-                                        return "action";
-                                    default:
-                                        return "unknown";
-                                }
-                            })();
-                            const csvData = (() => {
-                                if (settingKeyOpenai !== "") {
-                                    return "日付,種別,内容1,内容2\n" + histories.filter(h => filterHistory(h.speech_type)).map(h => `${dayjs.unix(h.created_at_unixtime).format('YYYY-M-D H:mm')},${typeMapper(h.speech_type)},"${h.content}","${h.content_2 || ""}"`).join("\n");
-                                } else if (histories.some(h => h.speech_type === "action")) {
-                                    return "日付,種別,内容1,内容2\n" + histories.filter(h => filterHistory(h.speech_type)).map(h => `${dayjs.unix(h.created_at_unixtime).format('YYYY-M-D H:mm')},${typeMapper(h.speech_type)},"${h.content}","${h.content_2 || ""}"`).join("\n");
-                                } else {
-                                    return "日付,種別,内容\n" + histories.filter(h => filterHistory(h.speech_type)).map(h => `${dayjs.unix(h.created_at_unixtime).format('YYYY-M-D H:mm')},${typeMapper(h.speech_type)},"${h.content}"`).join("\n");
-                                }
-                            })()
-                            const path = await save({ defaultPath: `${selectedNote?.note_title.trim()}_${csvSuffix}.csv` });
-                            if (path) {
-                                await writeTextFile(path, csvData);
-                            }
-                        }}>
-                            <Download />
-                        </button>
-                        <div className="w-20 invisible rounded text-[12px]
-                        font-bold text-white py-1 bg-slate-600 right-7
-                        group-hover:visible absolute text-center z-10" style={{ top: (agentIdsWithNote.length > 0 || selectedAgent.length > 0) ? "194px" : "158px" }}>ダウンロード
-                        </div>
-                    </div>
+                    <NoteExportMenu
+                        noteId={selectedNote!.note_id}
+                        title={selectedNote!.note_title}
+                        histories={histories}
+                        includeActionColumn={chatAvailable}
+                        recording={isRecording && recordingNote === selectedNote!.note_id}
+                    />
                 </div>
             </div>
         </div>

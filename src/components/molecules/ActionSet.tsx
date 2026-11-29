@@ -6,12 +6,13 @@ import { Tool } from "../../type/Tool.type"
 import { settingSurveyToolEnabledState } from "../../store/atoms/settingSurveyToolEnabledState"
 import { settingSearchToolEnabledState } from "../../store/atoms/settingSearchToolEnabledState"
 
-const ActionSet = (): JSX.Element => {
+const ActionSet = ({ allowTools }: { allowTools: boolean }): JSX.Element => {
     const dropdownRef = useRef<HTMLLabelElement>(null)
 
     const [targetAction, setTargetAction] = useRecoilState(actionState)
     const [actions, setActions] = useState<string[]>(["チャット", "発話サジェスト", "ツール"])
     const [toggle, setToggle] = useState(false)
+    const availableActions = allowTools ? actions : actions.filter(action => action !== "ツール")
 
     const change = (actionName: string) => {
         setTargetAction(actionName)
@@ -58,7 +59,7 @@ const ActionSet = (): JSX.Element => {
                 style={{ backgroundColor: "hsl(var(--b1) / var(--tw-bg-opacity))", border: "1px solid hsl(var(--bc) / 0.2)" }}
             >
                 <ul className="max-h-56 overflow-y-scroll rounded-box scrollbar-transparent">
-                    {actions.map((action, i) => (
+                    {availableActions.map((action, i) => (
                         <li key={"action_" + i}>
                             <label className="label inline-flex active:!bg-inherit">
                                 <input className="radio radio-accent" type="radio" name={"action-input_" + i} checked={action === targetAction} value={action} onChange={() => change(action)} />

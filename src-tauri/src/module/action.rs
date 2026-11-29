@@ -1,17 +1,115 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::HashMap, fs, path::Path};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
 
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE},
     Client,
 };
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::{
+    chat_provider::ChatProvider,
     mcp_host::ToolConfig,
     sqlite::{Content, Sqlite, ToolExecution, ToolExecutionCmd},
 };
 use tokio::runtime::Runtime;
+
+pub struct ActionContext {
+    history: Vec<Content>,
+    screenshots: Vec<String>,
+}
+
+impl ActionContext {
+    pub fn load(
+        app: &AppHandle,
+        sqlite: &Sqlite,
+        note_id: u64,
+        action_id: u16,
+    ) -> Result<Self, rusqlite::Error> {
+        let mut history = sqlite.select_action_contents(note_id, action_id)?;
+        let mut screenshots = Vec::new();
+        let directory = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .and_then(|path| path.canonicalize().ok());
+        for entry in history
+            .iter_mut()
+            .filter(|entry| entry.speech_type == "screenshot")
+        {
+            let image = Path::new(&entry.content)
+                .canonicalize()
+                .ok()
+                .filter(|path| directory.as_ref().is_some_and(|dir| path.starts_with(dir)))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+                .and_then(|path| fs::read(path).ok());
+            entry.content = if let Some(bytes) = image {
+                screenshots.push(STANDARD.encode(bytes));
+                format!("[スクリーンショット {}]", screenshots.len())
+            } else {
+                "[スクリーンショットを読み込めませんでした]".into()
+            };
+        }
+        Ok(Self {
+            history,
+            screenshots,
+        })
+    }
+
+    fn append_history(&self, prompt: &mut String) {
+        let mut current_type = "";
+        for content in &self.history {
+            let section = match content.speech_type.as_str() {
+                "speech" => "transcription",
+                "action" => "assistant",
+                _ => "note",
+            };
+            if section != current_type || section == "assistant" {
+                if !current_type.is_empty() {
+                    prompt.push_str(":::\n");
+                }
+                prompt.push_str(&format!(":::{section}\n"));
+                current_type = section;
+            }
+            if section == "assistant" {
+                let question = if content.action_type == "suggest" {
+                    "次の発言者のための3つの発話サジェストとその理由を生成してください。"
+                } else {
+                    &content.content
+                };
+                prompt.push_str(&format!(
+                    "[query]\n{question}\n[answer]\n{}\n",
+                    content.content_2
+                ));
+            } else {
+                prompt.push_str(&content.content);
+                prompt.push('\n');
+            }
+        }
+        if !current_type.is_empty() {
+            prompt.push_str(":::\n");
+        }
+    }
+
+    fn user_content(&self, question: String) -> Value {
+        if self.screenshots.is_empty() {
+            return Value::String(question);
+        }
+        let mut blocks = vec![json!({ "type": "text", "text": question })];
+        for (index, image) in self.screenshots.iter().enumerate() {
+            blocks.push(
+                json!({ "type": "text", "text": format!("[スクリーンショット {}]", index + 1) }),
+            );
+            blocks.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/png;base64,{image}") }
+            }));
+        }
+        Value::Array(blocks)
+    }
+}
 
 pub struct Action {
     runtime: Runtime,
@@ -19,45 +117,39 @@ pub struct Action {
     sqlite: Sqlite,
     note_id: u64,
     model: String,
-    token: String,
+    openai_key: String,
+    provider: ChatProvider,
 }
 
 impl Action {
-    pub fn new(app_handle: AppHandle, note_id: u64) -> Self {
+    pub fn new(app_handle: AppHandle, note_id: u64) -> Result<Self, String> {
         let runtime = Runtime::new().expect("Failed to create Tokio runtime");
         let sqlite = Sqlite::new(app_handle.clone());
-        let token = sqlite.select_whisper_token().unwrap();
+        let openai_key = sqlite.select_whisper_token().unwrap_or_default();
+        let provider = ChatProvider::load(&sqlite, openai_key.clone())?;
         let model = sqlite
             .select_ai_model()
             .unwrap_or_else(|_| "gpt-4o-mini".to_string());
 
-        Self {
+        Ok(Self {
             runtime,
             app_handle,
             sqlite,
             note_id,
             model,
-            token,
-        }
+            openai_key,
+            provider,
+        })
     }
 
     async fn request_gpt(
-        model: String,
+        provider: &ChatProvider,
+        openai_model: &str,
         question: String,
-        contents: Vec<Content>,
-        token: String,
+        context: ActionContext,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let url = "https://api.openai.com/v1/chat/completions";
+        let model = provider.model(openai_model);
         let temperature = 0;
-
-        let client = Client::new();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", token))?,
-        );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         let mut messages: Vec<Value> = Vec::new();
         let mut prompt = "あなたは高度な文字起こし解析AIアシスタントです。
@@ -86,70 +178,24 @@ impl Action {
 以下に提供される情報を上記の手順に従って分析し、次のユーザーの質問に答えてください：
 
 ".to_string();
-        let mut current_type = String::new();
-        let mut current_content = String::new();
-
-        for content in contents.iter() {
-            match content.speech_type.as_str() {
-                "action" => {
-                    if !current_content.is_empty() {
-                        prompt
-                            .push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-                        current_content.clear();
-                    }
-                    if content.action_type == "suggest" {
-                        prompt.push_str(&format!(
-                                ":::assistant\n[query]\n次の発言者のための3つの発話サジェストとその理由を生成してください。\n[answer] {}\n{}\n:::\n",
-                                content.content, content.content_2
-                            ));
-                    } else {
-                        prompt.push_str(&format!(
-                            ":::assistant\n[query]\n{}\n[answer]\n{}\n:::\n",
-                            content.content, content.content_2
-                        ));
-                    }
-                }
-                "speech" | _ => {
-                    let speech_type = if content.speech_type == "speech" {
-                        "transcription"
-                    } else if content.speech_type == "memo" {
-                        "note"
-                    } else {
-                        // "screenshot"
-                        "note"
-                    };
-                    if speech_type != current_type && !current_content.is_empty() {
-                        prompt
-                            .push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-                        current_content.clear();
-                    }
-                    current_type = speech_type.to_string();
-                    current_content.push_str(&content.content);
-                    current_content.push('\n');
-                }
-            }
-        }
-
-        if !current_content.is_empty() {
-            prompt.push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-        }
+        context.append_history(&mut prompt);
         prompt.push_str("\n回答の際は、上記の手順に従い、情報を適切に統合し、構造化された形で提供してください。次のユーザーの質問に直接答え、必要に応じて追加の洞察や説明を加えてください。");
 
         // 将来的には、『assistant』roleではなく『developer』roleにする必要がある。現時点ではAPI側が未対応@2025/01/02
         messages.push(json!({
-            "role": if model == "o1-low" || model == "o1" || model == "o1-high" || model == "o3-low" || model == "o3" || model == "o3-high" || model == "o3-mini-low" || model == "o3-mini" || model == "o3-mini-high" || model == "gpt-4.1" || model == "gpt-4.1-mini" || model == "gpt-4.1-nano" || model == "o4-mini-low" || model == "o4-mini" || model == "o4-mini-high" {"developer"} else if model == "o1-mini" || model == "o1-preview" {"assistant"} else {"system"},
+            "role": if provider.is_custom() {"system"} else if model == "o1-low" || model == "o1" || model == "o1-high" || model == "o3-low" || model == "o3" || model == "o3-high" || model == "o3-mini-low" || model == "o3-mini" || model == "o3-mini-high" || model == "gpt-4.1" || model == "gpt-4.1-mini" || model == "gpt-4.1-nano" || model == "o4-mini-low" || model == "o4-mini" || model == "o4-mini-high" {"developer"} else if model == "o1-mini" || model == "o1-preview" {"assistant"} else {"system"},
             "content": prompt
         }));
         messages.push(json!({
             "role": "user",
-            "content": question
+            "content": context.user_content(question)
         }));
 
         // for debugging
         // println!("messages: {:?}", messages);
 
         // 現時点ではAPI側がtemparatureパラメータに未対応@2025/01/02
-        let post_body = if model == "o1-mini" || model == "o1-preview" {
+        let post_body = if provider.is_custom() || model == "o1-mini" || model == "o1-preview" {
             json!({
               "model": model,
               "messages": messages
@@ -224,43 +270,14 @@ impl Action {
             })
         };
 
-        let response = client
-            .post(url)
-            .headers(headers)
-            .json(&post_body)
-            .send()
-            .await?;
-
-        let status = response.status();
-        let json_response: Value = response.json().await?;
-
-        let response_text = if status == 200 {
-            json_response["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("choices[0].message.content field not found")
-                .to_string()
-        } else {
-            json_response.to_string()
-        };
-
-        Ok(response_text)
+        provider.complete_text(post_body).await
     }
 
     async fn request_gpt_suggest(
-        contents: Vec<Content>,
-        token: String,
+        context: ActionContext,
+        provider: &ChatProvider,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let url = "https://api.openai.com/v1/chat/completions";
         let temperature = 0.7;
-
-        let client = Client::new();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", token))?,
-        );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         let mut messages: Vec<Value> = Vec::new();
         let mut prompt = "あなたは高度な会話分析・発話提案AIアシスタントです。提供される情報を分析し、次の発言者に対して適切な発話サジェストを生成することがあなたの役割です。以下の手順に従って処理を行ってください：
@@ -290,61 +307,15 @@ impl Action {
 以下に提供される情報を上記の手順に従って分析し、中立的、ポジティブ（質問・共感を含む）、ネガティブな3つの発話サジェストとその理由を生成してください。各サジェストは自然で、会話の流れに沿ったものにしてください：
 
 ".to_string();
-        let mut current_type = String::new();
-        let mut current_content = String::new();
-
-        for content in contents.iter() {
-            match content.speech_type.as_str() {
-                "action" => {
-                    if !current_content.is_empty() {
-                        prompt
-                            .push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-                        current_content.clear();
-                    }
-                    if content.action_type == "suggest" {
-                        prompt.push_str(&format!(
-                                ":::assistant\n[query]\n次の発言者のための3つの発話サジェストとその理由を生成してください。\n[answer] {}\n{}\n:::\n",
-                                content.content, content.content_2
-                            ));
-                    } else {
-                        prompt.push_str(&format!(
-                            ":::assistant\n[query]\n{}\n[answer]\n{}\n:::\n",
-                            content.content, content.content_2
-                        ));
-                    }
-                }
-                "speech" | _ => {
-                    let speech_type = if content.speech_type == "speech" {
-                        "transcription"
-                    } else if content.speech_type == "memo" {
-                        "note"
-                    } else {
-                        // "screenshot"
-                        "note"
-                    };
-                    if speech_type != current_type && !current_content.is_empty() {
-                        prompt
-                            .push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-                        current_content.clear();
-                    }
-                    current_type = speech_type.to_string();
-                    current_content.push_str(&content.content);
-                    current_content.push('\n');
-                }
-            }
-        }
-
-        if !current_content.is_empty() {
-            prompt.push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-        }
+        context.append_history(&mut prompt);
 
         messages.push(json!({
-            "role": "developer",
+            "role": provider.system_role(),
             "content": prompt
         }));
         messages.push(json!({
             "role": "user",
-            "content": "上記の情報を基に、次の発言者のための3つの発話サジェストとその理由を生成してください。"
+            "content": context.user_content("上記の情報を基に、次の発言者のための3つの発話サジェストとその理由を生成してください。".into())
         }));
 
         // for debugging
@@ -388,221 +359,84 @@ impl Action {
         });
 
         let post_body = json!({
-          "model": "gpt-4.1",
+          "model": provider.model("gpt-4.1"),
           "temperature": temperature,
           "messages": messages,
           "response_format": response_format
         });
 
-        let response = client
-            .post(url)
-            .headers(headers)
-            .json(&post_body)
-            .send()
-            .await?;
-
-        let status = response.status();
-        let json_response: Value = response.json().await?;
-
-        let response_text = if status == 200 {
-            json_response["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("choices[0].message.content field not found")
-                .to_string()
-        } else {
-            json_response.to_string()
-        };
-
-        Ok(response_text)
+        provider.complete_text(post_body).await
     }
 
-    pub fn execute(&mut self, tools: HashMap<String, Vec<Value>>) {
-        if self.token.is_empty() {
-            println!("whisper token is empty, so skipping...");
-            return;
+    pub fn execute(
+        &self,
+        tools: HashMap<String, Vec<Value>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.openai_key.is_empty() && !self.provider.is_custom() {
+            return Ok(());
         }
-        let mut is_executing = IS_EXECUTING.lock().unwrap();
-        *is_executing = true;
 
         self.runtime.block_on(async {
-            while let Ok(action) = self.sqlite.select_first_unexecuted_action(self.note_id) {
-                match self
+            let allow_tools = !self.openai_key.is_empty() && !self.provider.is_custom();
+            loop {
+                let action = match self
                     .sqlite
-                    .select_has_no_permission_of_execute_action(self.note_id, action.id)
+                    .select_first_unexecuted_action(self.note_id, allow_tools)
                 {
-                    Ok(permissions) => {
-                        if permissions.is_empty()
-                            || permissions.iter().any(|p| p.model == "whisper")
-                        {
-                            match self.sqlite.select_contents_by(self.note_id, action.id) {
-                                Ok(contents) => match action.action_type.as_str() {
-                                    "chat" => {
-                                        match Self::request_gpt(
-                                            self.model.clone(),
-                                            action.content,
-                                            contents,
-                                            self.token.clone(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(answer) => {
-                                                match self.sqlite.update_action_content_2(
-                                                    action.id,
-                                                    answer.clone(),
-                                                ) {
-                                                    Ok(result) => {
-                                                        let _ = self
-                                                            .app_handle
-                                                            .emit("actionExecuted", result);
-                                                    }
-                                                    Err(e) => {
-                                                        println!(
-                                                            "Error updating action content_2: {:?}",
-                                                            e
-                                                        );
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {
-                                                println!(
-                                                    "gpt api is temporarily failed, so skipping..."
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    "suggest" => {
-                                        match Self::request_gpt_suggest(
-                                            contents,
-                                            self.token.clone(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(answer) => {
-                                                match self.sqlite.update_action_content_2(
-                                                    action.id,
-                                                    answer.clone(),
-                                                ) {
-                                                    Ok(result) => {
-                                                        let _ = self
-                                                            .app_handle
-                                                            .emit("actionExecuted", result);
-                                                    }
-                                                    Err(e) => {
-                                                        println!(
-                                                            "Error updating action content_2: {:?}",
-                                                            e
-                                                        );
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {
-                                                println!(
-                                                    "gpt api is temporarily failed, so skipping..."
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    "tool" => {
-                                        match request_gpt_tool(
-                                            tools.clone(),
-                                            action.content,
-                                            contents,
-                                            self.token.clone(),
-                                            None,
-                                            self.sqlite.select_all_tools().unwrap(),
-                                            self.sqlite.select_survey_tool_enabled().unwrap(),
-                                            self.sqlite.select_search_tool_enabled().unwrap(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(answer) => {
-                                                match self.sqlite.update_action_content_2(
-                                                    action.id,
-                                                    serde_json::to_string(&answer).unwrap(),
-                                                ) {
-                                                    Ok(result) => {
-                                                        let _ = self
-                                                            .app_handle
-                                                            .emit("actionExecuted", result);
-                                                    }
-                                                    Err(e) => {
-                                                        println!(
-                                                            "Error updating action content_2: {:?}",
-                                                            e
-                                                        );
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {
-                                                println!(
-                                                    "gpt api is temporarily failed, so skipping..."
-                                                );
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    &_ => {
-                                        println!("Unsupported action type, so skipping...");
-                                        break;
-                                    }
-                                },
-                                Err(e) => {
-                                    println!("Error selecting contents: {:?}", e);
-                                    break;
-                                }
-                            }
+                    Ok(action) => action,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let context =
+                    ActionContext::load(&self.app_handle, &self.sqlite, self.note_id, action.id)?;
+                let action_type = action.action_type.as_str();
+                let answer = match action_type {
+                    "chat" => {
+                        Self::request_gpt(&self.provider, &self.model, action.content, context)
+                            .await
+                    }
+                    "suggest" => Self::request_gpt_suggest(context, &self.provider).await,
+                    "tool" => request_gpt_tool(
+                        tools.clone(),
+                        action.content,
+                        context,
+                        self.openai_key.clone(),
+                        None,
+                        self.sqlite.select_all_tools()?,
+                        self.sqlite.select_survey_tool_enabled()?,
+                        self.sqlite.select_search_tool_enabled()?,
+                    )
+                    .await
+                    .and_then(|result| Ok(serde_json::to_string(&result)?)),
+                    _ => return Err("Unsupported action type".into()),
+                };
+                let answer = match answer {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        let message = format!("AI の応答を取得できませんでした。{error}");
+                        if action_type == "tool" {
+                            serde_json::to_string(&ToolExecution {
+                                is_required_user_permission: false,
+                                content: message,
+                                cmds: Vec::new(),
+                            })?
                         } else {
-                            println!(
-                                "has_no_permission_of_execute_action is false, so skipping..."
-                            );
-                            break;
+                            message
                         }
                     }
-                    Err(e) => {
-                        println!("Error checking permissions: {:?}", e);
-                        break;
-                    }
-                }
+                };
+                let result = self.sqlite.update_action_content_2(action.id, answer)?;
+                self.app_handle.emit("actionExecuted", result)?;
             }
-        });
-
-        *is_executing = false;
-    }
-}
-
-pub static SINGLETON_INSTANCE: Mutex<Option<Action>> = Mutex::new(None);
-pub static IS_EXECUTING: Mutex<bool> = Mutex::new(false);
-
-pub fn initialize_action(app_handle: AppHandle, note_id: u64) -> bool {
-    let mut singleton = SINGLETON_INSTANCE.lock().unwrap();
-    let is_executing = IS_EXECUTING.lock().unwrap();
-    if singleton.is_none() {
-        *singleton = Some(Action::new(app_handle, note_id));
-        true
-    } else if *is_executing {
-        false
-    } else {
-        true
-    }
-}
-
-pub fn drop_action() {
-    let is_executing = IS_EXECUTING.lock().unwrap();
-    if !*is_executing {
-        let mut singleton = SINGLETON_INSTANCE.lock().unwrap();
-        *singleton = None;
+            Ok(())
+        })
     }
 }
 
 pub async fn request_gpt_tool(
     tools: HashMap<String, Vec<Value>>,
     question: String,
-    contents: Vec<Content>,
+    context: ActionContext,
     token: String,
     executed_cmds: Option<Vec<ToolExecutionCmd>>,
     updated_tools: HashMap<String, ToolConfig>,
@@ -648,51 +482,7 @@ b) 他に適切なツールがない、または全て期待通りの結果が�
 以下に提供される情報を上記の手順に従って分析し、次のユーザーの質問に答えてください：
 
 ".to_string();
-    let mut current_type = String::new();
-    let mut current_content = String::new();
-
-    for content in contents.iter() {
-        match content.speech_type.as_str() {
-            "action" => {
-                if !current_content.is_empty() {
-                    prompt.push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-                    current_content.clear();
-                }
-                if content.action_type == "suggest" {
-                    prompt.push_str(&format!(
-                            ":::assistant\n[query]\n次の発言者のための3つの発話サジェストとその理由を生成してください。\n[answer] {}\n{}\n:::\n",
-                            content.content, content.content_2
-                        ));
-                } else {
-                    prompt.push_str(&format!(
-                        ":::assistant\n[query]\n{}\n[answer]\n{}\n:::\n",
-                        content.content, content.content_2
-                    ));
-                }
-            }
-            "speech" | _ => {
-                let speech_type = if content.speech_type == "speech" {
-                    "transcription"
-                } else if content.speech_type == "memo" {
-                    "note"
-                } else {
-                    // "screenshot"
-                    "note"
-                };
-                if speech_type != current_type && !current_content.is_empty() {
-                    prompt.push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-                    current_content.clear();
-                }
-                current_type = speech_type.to_string();
-                current_content.push_str(&content.content);
-                current_content.push('\n');
-            }
-        }
-    }
-
-    if !current_content.is_empty() {
-        prompt.push_str(&format!(":::{}\n{}\n:::\n", current_type, current_content));
-    }
+    context.append_history(&mut prompt);
     prompt.push_str("\n回答の際は、上記の手順に従い、情報を適切に統合し、必要に応じてツールを使用するか、次のユーザーの質問に直接応えてください。");
 
     messages.push(json!({
@@ -701,7 +491,7 @@ b) 他に適切なツールがない、または全て期待通りの結果が�
     }));
     messages.push(json!({
         "role": "user",
-        "content": question
+        "content": context.user_content(question)
     }));
 
     if let Some(cmds) = executed_cmds.clone() {
@@ -739,7 +529,7 @@ b) 他に適切なツールがない、または全て期待通りの結果が�
         values.iter().map(|value| {
             let original_description = value.get("description").and_then(|v| v.as_str()).unwrap_or_default();
             let instruction = tool_config.and_then(|tc| tc.instruction.as_deref()).unwrap_or_default();
-            
+
             let combined_description = if !instruction.is_empty() {
                 format!("{}\n\nツール全体の説明: {}", original_description, instruction)
             } else {

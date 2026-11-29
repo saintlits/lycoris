@@ -101,8 +101,8 @@ export default class DB {
 
   public async saveSpeech(speech: SpeechHistoryType): Promise<SpeechHistoryType> {
     const { lastInsertId } = await this.db.execute(
-      'INSERT INTO speeches(speech_type, action_type, created_at_unixtime, content, wav, model, model_description, note_id) VALUES($1, $2, $3, $4, $5, $6, $7, $8)',
-      [speech.speech_type, speech.action_type, speech.created_at_unixtime, speech.content, speech.wav, speech.model, speech.model_description, speech.note_id]
+      'INSERT INTO speeches(speech_type, action_type, created_at_unixtime, content, wav, model, model_description, note_id, action_context) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+      [speech.speech_type, speech.action_type, speech.created_at_unixtime, speech.content, speech.wav, speech.model, speech.model_description, speech.note_id, speech.action_context ?? null]
     )
 
     return {

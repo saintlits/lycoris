@@ -62,11 +62,6 @@ pub struct Content {
     pub content_2: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Permission {
-    pub model: String,
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolExecutionCmd {
     pub call_id: String,
@@ -651,6 +646,34 @@ impl Sqlite {
         );
     }
 
+    pub fn read_setting(&self, name: &str) -> rusqlite::Result<String> {
+        self.conn.query_row(
+            "SELECT setting_status FROM settings WHERE setting_name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn write_setting(&self, name: &str, value: &str) -> rusqlite::Result<()> {
+        let updated = self.conn.execute(
+            "UPDATE settings SET setting_status = ?1 WHERE setting_name = ?2",
+            params![value, name],
+        )?;
+        if updated == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub fn select_audio_paths(&self, note_id: u64) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT wav FROM speeches WHERE note_id = ?1 AND speech_type = 'speech'
+             AND wav IS NOT NULL AND wav <> '' ORDER BY created_at_unixtime, id",
+        )?;
+        let paths = stmt.query_map([note_id], |row| row.get(0))?;
+        paths.collect()
+    }
+
     pub fn select_amivoice_token(&self) -> Result<String, rusqlite::Error> {
         return self.conn.query_row(
             "SELECT setting_status FROM settings WHERE setting_name = \"settingKeyAmivoice\"",
@@ -744,17 +767,42 @@ impl Sqlite {
         note_id: u64,
         id: u16,
     ) -> Result<Vec<Content>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT speech_type,action_type,content,content_2 FROM speeches WHERE note_id = ?1 AND id < ?2 ORDER BY created_at_unixtime ASC").unwrap();
+        self.select_contents(note_id, id, None)
+    }
+
+    pub fn select_action_contents(
+        &self,
+        note_id: u64,
+        id: u16,
+    ) -> Result<Vec<Content>, rusqlite::Error> {
+        let filter: Option<String> = self.conn.query_row(
+            "SELECT action_context FROM speeches WHERE note_id = ?1 AND id = ?2 AND speech_type = 'action'",
+            params![note_id, id],
+            |row| row.get(0),
+        )?;
+        self.select_contents(note_id, id, filter.as_deref())
+    }
+
+    fn select_contents(
+        &self,
+        note_id: u64,
+        id: u16,
+        filter: Option<&str>,
+    ) -> Result<Vec<Content>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT speech_type, action_type, content, content_2 FROM speeches
+             WHERE note_id = ?1 AND id < ?2 AND (?3 IS NULL OR speech_type = ?3)
+             ORDER BY created_at_unixtime, id",
+        )?;
         let results = stmt
-            .query_map(params![note_id, id], |row| {
+            .query_map(params![note_id, id, filter], |row| {
                 Ok(Content {
-                    speech_type: row.get_unwrap(0),
+                    speech_type: row.get(0)?,
                     action_type: row.get(1).unwrap_or_default(),
-                    content: row.get_unwrap(2),
+                    content: row.get(2)?,
                     content_2: row.get(3).unwrap_or_default(),
                 })
-            })
-            .unwrap()
+            })?
             .collect::<Result<Vec<_>, rusqlite::Error>>();
         results
     }
@@ -762,28 +810,12 @@ impl Sqlite {
     pub fn select_first_unexecuted_action(
         &self,
         note_id: u64,
+        allow_tools: bool,
     ) -> Result<UnexecutedAction, rusqlite::Error> {
-        return self.conn.query_row("SELECT id, action_type, content FROM speeches WHERE speech_type = \"action\" AND content_2 IS NULL AND note_id = ?1 ORDER BY created_at_unixtime ASC LIMIT 1",
-            params![note_id],
+        return self.conn.query_row("SELECT id, action_type, content FROM speeches WHERE speech_type = \"action\" AND content_2 IS NULL AND note_id = ?1 AND (?2 OR action_type <> 'tool') ORDER BY created_at_unixtime, id LIMIT 1",
+            params![note_id, allow_tools],
             |row| Ok(UnexecutedAction{id: row.get_unwrap(0), action_type: row.get_unwrap(1), content: row.get_unwrap(2)}),
         );
-    }
-
-    pub fn select_has_no_permission_of_execute_action(
-        &self,
-        note_id: u64,
-        id: u16,
-    ) -> Result<Vec<Permission>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT model FROM speeches WHERE id = (SELECT MAX(id) FROM speeches WHERE note_id = ?1 AND id < ?2 AND model != \"manual\") OR id = (SELECT MIN(id) FROM speeches WHERE note_id = ?1 AND id > ?2 AND model = \"whisper\")").unwrap();
-        let results = stmt
-            .query_map(params![note_id, id], |row| {
-                Ok(Permission {
-                    model: row.get_unwrap(0),
-                })
-            })
-            .unwrap()
-            .collect::<Result<Vec<_>, rusqlite::Error>>();
-        results
     }
 
     pub fn update_action_content_2(
@@ -944,5 +976,48 @@ impl Sqlite {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_reads_the_scope_saved_at_submission() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../../migrations/001.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../../migrations/002.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../../migrations/003.sql"))
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO notes (id) VALUES (1), (2);
+             INSERT INTO speeches (id, note_id, speech_type, content, action_context) VALUES
+                 (1, 1, 'speech', 'spoken words', NULL),
+                 (2, 1, 'screenshot', 'image file', NULL),
+                 (3, 1, 'memo', 'memo', NULL),
+                 (4, 2, 'speech', 'other note', NULL),
+                 (5, 1, 'action', 'all', NULL),
+                 (6, 1, 'action', 'speech only', 'speech'),
+                 (7, 1, 'action', 'screenshot only', 'screenshot'),
+                 (8, 1, 'speech', 'later words', NULL);",
+        )
+        .unwrap();
+        let db = Sqlite { conn };
+        let all = db.select_action_contents(1, 5).unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.speech_type.as_str())
+                .collect::<Vec<_>>(),
+            ["speech", "screenshot", "memo"]
+        );
+        let speech = db.select_action_contents(1, 6).unwrap();
+        assert_eq!(speech.len(), 1);
+        assert_eq!(speech[0].content, "spoken words");
+        let screenshot = db.select_action_contents(1, 7).unwrap();
+        assert_eq!(screenshot.len(), 1);
+        assert_eq!(screenshot[0].content, "image file");
     }
 }

@@ -1,9 +1,5 @@
-use super::sqlite::Sqlite;
+use super::{chat_provider::ChatProvider, sqlite::Sqlite};
 
-use reqwest::{
-    header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE},
-    Client,
-};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use tokio::runtime::Runtime;
@@ -14,44 +10,35 @@ pub struct Agent {
     note_id: u64,
     agent: String,
     sqlite: Sqlite,
-    token: String,
+    provider: ChatProvider,
 }
 
 impl Agent {
-    pub fn new(app_handle: AppHandle, note_id: u64, agent: String) -> Self {
+    pub fn new(app_handle: AppHandle, note_id: u64, agent: String) -> Result<Self, String> {
         let runtime = Runtime::new().expect("Failed to create Tokio runtime");
         let sqlite = Sqlite::new(app_handle.clone());
-        let token = sqlite.select_whisper_token().unwrap();
+        let provider =
+            ChatProvider::load(&sqlite, sqlite.select_whisper_token().unwrap_or_default())?;
 
-        Agent {
+        Ok(Agent {
             runtime,
             app_handle,
             sqlite,
             note_id,
             agent,
-            token,
-        }
+            provider,
+        })
     }
 
     async fn request(
         content: String,
-        token: String,
+        provider: &ChatProvider,
         agent: &super::sqlite::Agent,
         agent_speeches: Vec<super::sqlite::AgentHistory>,
         speeches: Vec<super::sqlite::Speech>,
         workspace_content: String,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let url = "https://api.openai.com/v1/chat/completions";
         let temperature = 0.2;
-
-        let client = Client::new();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", token))?,
-        );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         let mut messages: Vec<Value> = Vec::new();
         let mut system_prompt = format!(
@@ -80,7 +67,7 @@ impl Agent {
         }
 
         messages.push(json!({
-            "role": "developer",
+            "role": provider.system_role(),
             "content": system_prompt
         }));
 
@@ -164,61 +151,29 @@ impl Agent {
         });
 
         let post_body = json!({
-            "model": "gpt-4.1",
+            "model": provider.model("gpt-4.1"),
             "temperature": temperature,
             "messages": messages,
             "response_format": response_format
         });
 
-        let response = client
-            .post(url)
-            .headers(headers)
-            .json(&post_body)
-            .send()
-            .await?;
-
-        let status = response.status();
-        let json_response: Value = response.json().await?;
-
-        let response_text = if status == 200 {
-            let content_str = json_response["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("choices[0].message.content field not found");
-
-            if let Ok(content_json) = serde_json::from_str::<Value>(content_str) {
-                content_json["result"]
-                    .as_str()
-                    .unwrap_or("result field not found")
-                    .to_string()
-            } else {
-                "Failed to parse content as JSON".to_string()
-            }
-        } else {
-            json_response.to_string()
-        };
-
-        Ok(response_text)
+        let response = provider.complete_text(post_body).await?;
+        let content: Value = serde_json::from_str(&response)?;
+        Ok(content["result"]
+            .as_str()
+            .ok_or("result field not found")?
+            .to_string())
     }
 
     async fn request_with_workspace(
         content: String,
-        token: String,
+        provider: &ChatProvider,
         agent: &super::sqlite::Agent,
         workspace_content: String,
         agent_speeches: Vec<super::sqlite::AgentHistory>,
         speeches: Vec<super::sqlite::Speech>,
     ) -> Result<(String, bool), Box<dyn std::error::Error>> {
-        let url = "https://api.openai.com/v1/chat/completions";
         let temperature = 0.2;
-
-        let client = Client::new();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", token))?,
-        );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         let mut messages: Vec<Value> = Vec::new();
         let mut system_prompt = format!(
@@ -247,7 +202,7 @@ impl Agent {
         }
 
         messages.push(json!({
-            "role": "developer",
+            "role": provider.system_role(),
             "content": system_prompt
         }));
 
@@ -347,44 +302,21 @@ impl Agent {
         });
 
         let post_body = json!({
-            "model": "gpt-4.1",
+            "model": provider.model("gpt-4.1"),
             "temperature": temperature,
             "messages": messages,
             "response_format": response_format
         });
 
-        let response = client
-            .post(url)
-            .headers(headers)
-            .json(&post_body)
-            .send()
-            .await?;
-
-        let status = response.status();
-        let json_response: Value = response.json().await?;
-
-        let res: (String, bool) = if status == 200 {
-            let content_str = json_response["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap_or("choices[0].message.content field not found");
-
-            if let Ok(content_json) = serde_json::from_str::<Value>(content_str) {
-                let workspace = content_json["workspace"]
-                    .as_str()
-                    .unwrap_or("result field not found")
-                    .to_string();
-                let should_update_workspace = content_json["should_update_workspace"]
-                    .as_bool()
-                    .unwrap_or(false);
-                (workspace, should_update_workspace)
-            } else {
-                ("Failed to parse content as JSON".to_string(), false)
-            }
-        } else {
-            ("Failed to parse content as JSON".to_string(), false)
-        };
-
-        Ok(res)
+        let response = provider.complete_text(post_body).await?;
+        let content: Value = serde_json::from_str(&response)?;
+        let workspace = content["workspace"]
+            .as_str()
+            .ok_or("workspace field not found")?;
+        let should_update = content["should_update_workspace"]
+            .as_bool()
+            .unwrap_or(false);
+        Ok((workspace.to_string(), should_update))
     }
 
     fn execute(&mut self) -> Result<(), rusqlite::Error> {
@@ -394,7 +326,6 @@ impl Agent {
         whisper_speech_with_no_agent.and_then(|speech| {
             self.runtime.block_on(async {
                 let content = speech.content.clone();
-                let token = self.token.clone();
                 let mut agent_speeches = Vec::new();
                 let mut speeches = Vec::new();
                 if agent.ref_recent_conversation == 1 {
@@ -424,7 +355,7 @@ impl Agent {
                 if agent.mode == 0 {
                     match Self::request(
                         content.clone(),
-                        token.clone(),
+                        &self.provider,
                         &agent,
                         agent_speeches.clone(),
                         speeches.clone(),
@@ -458,7 +389,7 @@ impl Agent {
 
                     match Self::request_with_workspace(
                         content,
-                        token,
+                        &self.provider,
                         &agent,
                         workspace_content,
                         agent_speeches,

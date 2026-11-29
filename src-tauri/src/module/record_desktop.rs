@@ -30,9 +30,9 @@ use screencapturekit::{
 use vosk::Recognizer;
 
 use super::{
-    chat_online, recognizer::MyRecognizer, sqlite::Sqlite, transcription, transcription_amivoice,
-    transcription_hybrid, transcription_ja, transcription_online, translation_en, translation_ja,
-    translation_ja_high, writer::Writer,
+    audio::RecordingQuality, chat_online, recognizer::MyRecognizer, sqlite::Sqlite, transcription,
+    transcription_amivoice, transcription_hybrid, transcription_ja, transcription_online,
+    translation_en, translation_ja, translation_ja_high, writer::Writer,
 };
 
 pub struct RecordDesktop {
@@ -63,6 +63,8 @@ impl SCStreamOutputTrait for StoreAudioHandler {
                 .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
                 .collect();
 
+            Writer::write_input_data(&samples, self.channels, &self.writer_clone);
+
             if let Some(recognizer) = self.recognizer.upgrade() {
                 MyRecognizer::recognize(
                     self.app_handle.clone(),
@@ -73,8 +75,6 @@ impl SCStreamOutputTrait for StoreAudioHandler {
                     true,
                 );
             }
-
-            Writer::write_input_data::<f32, f32>(&samples, &self.writer_clone);
         }
     }
 }
@@ -88,6 +88,7 @@ impl RecordDesktop {
         &self,
         speaker_language: String,
         transcription_accuracy: String,
+        quality: RecordingQuality,
         note_id: u64,
         stop_record_rx: Receiver<()>,
         stop_record_clone_tx: Option<Sender<()>>,
@@ -122,10 +123,9 @@ impl RecordDesktop {
             .path()
             .data_dir()
             .unwrap_or(PathBuf::from("./"));
-        let audio_path = data_dir.join(BUNDLE_IDENTIFIER.to_string()).join(&format!(
-            "{}_desktop.wav",
-            &Local::now().timestamp().to_string()
-        ));
+        let audio_path = data_dir
+            .join(BUNDLE_IDENTIFIER)
+            .join(Writer::clip_name(true));
         let writer = Arc::new(Mutex::new(Some(Writer::build(
             audio_path.to_str().expect("error"),
             spec,
@@ -171,13 +171,15 @@ impl RecordDesktop {
             thread::spawn(move || loop {
                 match notify_decoding_state_is_finalized_rx.try_recv() {
                     Ok(mut text) => {
-                        let maybe_writer = {
-                            let mut guard = writer_for_thread.lock().unwrap();
-                            guard.take()
-                        };
+                        let audio_path = data_dir
+                            .join(BUNDLE_IDENTIFIER)
+                            .join(Writer::clip_name(true));
+                        let next_writer = Writer::build(audio_path.to_str().expect("error"), spec);
+                        let maybe_writer = writer_for_thread.lock().unwrap().replace(next_writer);
 
                         if let Some((w, path)) = maybe_writer {
                             w.finalize().expect("Error finalizing writer");
+                            quality.finish_clip(std::path::Path::new(&path));
 
                             let now = Local::now().timestamp();
                             if speaker_language.starts_with("ja")
@@ -203,13 +205,6 @@ impl RecordDesktop {
                                 .clone()
                                 .emit("finalTextRecognized", speech)
                                 .unwrap();
-
-                            let audio_path = data_dir
-                                .join(BUNDLE_IDENTIFIER.to_string())
-                                .join(&format!("{}_desktop.wav", &now.to_string()));
-                            let mut guard = writer_for_thread.lock().unwrap();
-                            guard
-                                .replace(Writer::build(&audio_path.to_str().expect("error"), spec));
                         }
                         if !is_no_transcription && !*is_converting.lock().unwrap() {
                             let is_converting_clone = Arc::clone(&is_converting);

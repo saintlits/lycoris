@@ -1,4 +1,4 @@
-import { useRecoilValue } from "recoil"
+import { useRecoilState, useRecoilValue } from "recoil"
 import { settingLanguageState } from "../../store/atoms/settingLanguageState"
 import { settingProcessState } from "../../store/atoms/settingProcessState"
 import { settingOnlineState } from "../../store/atoms/settingOnlineState"
@@ -43,14 +43,20 @@ import { SettingAgentAddButton } from "../molecules/SettingAgentAddButton"
 import { SettingAgentContent } from "../molecules/SettingAgentContent"
 import { ModelDownloadKushinadaButton } from "../molecules/ModelDownloadKushinadaButton"
 import { ModelDownloadKushinadaProgress } from "../molecules/ModelDownloadKushinadaProgress"
+import { SettingChatProviders } from "../molecules/SettingChatProviders"
+import { SettingHotkeys } from "../molecules/SettingHotkeys"
+import { SettingModel } from "../molecules/SettingModel"
+import { chatAvailableState } from "../../store/atoms/chatProvidersState"
 
 const SettingsMain = (): JSX.Element => {
     const settingLanguage = useRecoilValue(settingLanguageState);
     const settingProcess = useRecoilValue(settingProcessState);
     const settingOnline = useRecoilValue(settingOnlineState);
     const settingVoice = useRecoilValue(settingVoiceState);
-    const [settingCategory, setSettingCategory] = useState<0 | 1 | 2 | 3 | 4 | 5 | 6>(0);
+    const [settingCategory, setSettingCategory] = useState<0 | 1 | 2 | 3 | 4 | 5 | 6 | 7>(0);
     const settingKeyOpenai = useRecoilValue(settingKeyState("settingKeyOpenai"));
+    const [recordingQuality, setRecordingQuality] = useRecoilState(settingKeyState("settingRecordingQuality"));
+    const chatAvailable = useRecoilValue(chatAvailableState);
 
     return (
         <div className="settings py-5 pl-8" >
@@ -65,15 +71,28 @@ const SettingsMain = (): JSX.Element => {
                 <li><button onClick={() => { if (settingCategory !== 0) { setSettingCategory(0); } }} className={settingCategory === 0 ? "active" : ""}>基本設定</button></li>
                 <li><button onClick={() => { if (settingCategory !== 1) { setSettingCategory(1); } }} className={settingCategory === 1 ? "active" : ""}>APIキー管理</button></li>
                 <li className={settingKeyOpenai === "" ? "hidden" : ""}><button onClick={() => { if (settingCategory !== 2) { setSettingCategory(2); } }} className={settingCategory === 2 ? "active" : ""}>ツール管理</button></li>
-                <li className={settingKeyOpenai === "" ? "hidden" : ""}><button onClick={() => { if (settingCategory !== 5) { setSettingCategory(5); } }} className={settingCategory === 5 ? "active" : ""}>エージェント管理</button></li>
+                <li className={chatAvailable ? "" : "hidden"}><button onClick={() => { if (settingCategory !== 5) { setSettingCategory(5); } }} className={settingCategory === 5 ? "active" : ""}>エージェント管理</button></li>
                 <li><button onClick={() => { if (settingCategory !== 4) { setSettingCategory(4); } }} className={settingCategory === 4 ? "active" : ""}>外部サービス連携</button></li>
                 <li><button onClick={() => { if (settingCategory !== 3) { setSettingCategory(3); } }} className={settingCategory === 3 ? "active" : ""}>スマート読み上げ</button></li>
                 <li><button onClick={() => { if (settingCategory !== 6) { setSettingCategory(6); } }} className={settingCategory === 6 ? "active" : ""}>感情分析</button></li>
+                <li><button onClick={() => setSettingCategory(7)} className={settingCategory === 7 ? "active" : ""}>ホットキー</button></li>
                 <div className="flex-auto"></div>
             </ul>
             <div className="settings-inner overflow-auto mr-8 pb-4" style={{ height: `calc(100vh - 200px)` }}>
+                {settingCategory === 7 && <SettingHotkeys />}
                 {settingCategory === 0 && (
                     <div className="mt-2">
+                        <div className="px-5 py-4 mb-4 border bg-white/60 drop-shadow-md rounded-lg">
+                            <label className="flex flex-wrap items-center gap-4">
+                                <span className="text-xl">録音の音質</span>
+                                <select className="select select-bordered select-sm" value={recordingQuality || "high"} onChange={event => setRecordingQuality(event.target.value)}>
+                                    <option value="high">高（従来の音質）</option>
+                                    <option value="medium">中（最大 22.05 kHz / 16 bit）</option>
+                                    <option value="low">低（最大 16 kHz / 16 bit）</option>
+                                </select>
+                            </label>
+                            <p className="mt-2 text-sm">次の録音から適用されます。</p>
+                        </div>
                         <div className="px-5 cursor-default border pt-4 bg-white/60 drop-shadow-md rounded-lg">
                             <h2 className="text-xl mt-5 mb-4 flex items-center">
                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="size-6 mr-2">
@@ -680,7 +699,7 @@ const SettingsMain = (): JSX.Element => {
                             </h2>
                             <div className="px-5 mt-2">
                                 <div className="mb-8">
-                                    <p>利用したい各APIのAPIキーを登録してください。</p>
+                                    <p>利用する API の設定を選択してください。</p>
                                 </div>
                                 <div className="mb-4 border-b">
                                     <SettingOnlines />
@@ -696,6 +715,7 @@ const SettingsMain = (): JSX.Element => {
                                     <div className="mb-8">
                                         <SettingKey settingName="settingKeyOpenai" />
                                     </div>
+                                    <SettingModel />
                                 </>}
                                 {settingOnline === "AmiVoice" && <>
                                     <div className="mb-4 text-sm">
@@ -709,6 +729,7 @@ const SettingsMain = (): JSX.Element => {
                                     </div>
                                     <SettingAmiVoiceLogging />
                                 </>}
+                                {settingOnline === "カスタム" && <SettingChatProviders />}
                             </div>
                         </div>
                     </div>

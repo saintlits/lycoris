@@ -26,11 +26,7 @@ const AppWindow = (): JSX.Element => {
     const change = (appWindowId: number) => {
         dropdownRef.current?.focus();
         const targetAppWindows = appWindows.filter(({ id }) => id === appWindowId)
-        if (targetAppWindows.length > 1) {
-            setTargetWindow(null)
-        } else {
-            setTargetWindow(targetAppWindows[0])
-        }
+        setTargetWindow(targetAppWindows.length === 1 ? targetAppWindows[0] : null)
     }
     const click = (appName: string) => {
         setTargetApp(appName)
@@ -88,7 +84,7 @@ const AppWindow = (): JSX.Element => {
                 </div>}
             </div>
             <div className="h-2"></div>
-            <ScreenShotButton hasPermissionScreenCapture={hasPermissionScreenCapture} />
+            <ScreenShotButton />
         </>
     )
 }

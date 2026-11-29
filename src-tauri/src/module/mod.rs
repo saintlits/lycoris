@@ -1,8 +1,12 @@
 pub mod action;
+pub mod audio;
 pub mod chat_online;
+pub mod chat_provider;
 pub mod deleter;
 pub mod device;
 pub mod downloader;
+pub mod export;
+pub mod hotkeys;
 pub mod model_type_sbv2;
 pub mod model_type_vosk;
 pub mod model_type_whisper;

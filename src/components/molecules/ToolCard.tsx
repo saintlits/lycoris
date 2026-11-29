@@ -409,9 +409,10 @@ const ToolCard = ({ id, tool_results, note_id, note_title, clear, updateToolResu
                                                         await updateCmdContent(e.target.value, call_id, "result", e.currentTarget.dataset.enter === "true");
                                                     }}
                                                     onKeyDown={async (e) => {
-                                                        if (!(e.shiftKey && e.key === 'Enter')) {
+                                                        if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) {
                                                             return
                                                         }
+                                                        e.preventDefault();
                                                         e.currentTarget.dataset.enter = "true";
                                                         e.currentTarget.blur();
                                                     }}

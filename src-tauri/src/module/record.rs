@@ -16,9 +16,9 @@ use crossbeam_channel::{unbounded, Receiver};
 use tauri::{AppHandle, Emitter, Manager};
 
 use super::{
-    chat_online, recognizer::MyRecognizer, sqlite::Sqlite, transcription, transcription_amivoice,
-    transcription_hybrid, transcription_ja, transcription_online, translation_en, translation_ja,
-    translation_ja_high, writer::Writer,
+    audio::RecordingQuality, chat_online, recognizer::MyRecognizer, sqlite::Sqlite, transcription,
+    transcription_amivoice, transcription_hybrid, transcription_ja, transcription_online,
+    translation_en, translation_ja, translation_ja_high, writer::Writer,
 };
 
 pub struct Record {
@@ -35,6 +35,7 @@ impl Record {
         device_label: String,
         speaker_language: String,
         transcription_accuracy: String,
+        quality: RecordingQuality,
         note_id: u64,
         stop_record_rx: Receiver<()>,
     ) {
@@ -62,10 +63,14 @@ impl Record {
         let recognizer_clone = recognizer.clone();
 
         let spec = Writer::wav_spec_from_config(&config);
-        let data_dir = self.app_handle.path().data_dir().unwrap_or(PathBuf::from("./"));
+        let data_dir = self
+            .app_handle
+            .path()
+            .data_dir()
+            .unwrap_or(PathBuf::from("./"));
         let audio_path = data_dir
             .join(BUNDLE_IDENTIFIER.to_string())
-            .join(&format!("{}.wav", &Local::now().timestamp().to_string()));
+            .join(Writer::clip_name(false));
         let writer = Arc::new(Mutex::new(Some(Writer::build(
             &audio_path.to_str().expect("error"),
             spec,
@@ -79,6 +84,7 @@ impl Record {
             SampleFormat::F32 => device.build_input_stream(
                 &config.into(),
                 move |data: &[f32], _| {
+                    Writer::write_input_data(data, channels, &writer_clone);
                     MyRecognizer::recognize(
                         app_handle.clone(),
                         &mut recognizer_clone.lock().unwrap(),
@@ -87,13 +93,13 @@ impl Record {
                         notify_decoding_state_is_finalized_tx.clone(),
                         false,
                     );
-                    Writer::write_input_data::<f32, f32>(&data, &writer_clone);
                 },
                 err_fn,
             ),
             SampleFormat::U16 => device.build_input_stream(
                 &config.into(),
                 move |data: &[u16], _| {
+                    Writer::write_input_data(data, channels, &writer_clone);
                     MyRecognizer::recognize(
                         app_handle.clone(),
                         &mut recognizer_clone.lock().unwrap(),
@@ -102,13 +108,13 @@ impl Record {
                         notify_decoding_state_is_finalized_tx.clone(),
                         false,
                     );
-                    Writer::write_input_data::<u16, f32>(&data, &writer_clone);
                 },
                 err_fn,
             ),
             SampleFormat::I16 => device.build_input_stream(
                 &config.into(),
                 move |data: &[i16], _| {
+                    Writer::write_input_data(data, channels, &writer_clone);
                     MyRecognizer::recognize(
                         app_handle.clone(),
                         &mut recognizer_clone.lock().unwrap(),
@@ -117,7 +123,6 @@ impl Record {
                         notify_decoding_state_is_finalized_tx.clone(),
                         false,
                     );
-                    Writer::write_input_data::<i16, f32>(&data, &writer_clone);
                 },
                 err_fn,
             ),
@@ -138,8 +143,14 @@ impl Record {
         thread::spawn(move || loop {
             match notify_decoding_state_is_finalized_rx.try_recv() {
                 Ok(mut text) => {
-                    let (w, path) = writer.lock().unwrap().take().unwrap();
+                    let audio_path = data_dir
+                        .join(BUNDLE_IDENTIFIER.to_string())
+                        .join(Writer::clip_name(false));
+                    let next_writer = Writer::build(audio_path.to_str().expect("error"), spec);
+                    let (w, path) = writer.lock().unwrap().replace(next_writer).unwrap();
+
                     w.finalize().expect("Error finalizing writer");
+                    quality.finish_clip(std::path::Path::new(&path));
 
                     let now = Local::now().timestamp();
                     if speaker_language.starts_with("ja")
@@ -162,14 +173,6 @@ impl Record {
                         .clone()
                         .emit("finalTextRecognized", speech.unwrap())
                         .unwrap();
-
-                    let audio_path = data_dir
-                        .join(BUNDLE_IDENTIFIER.to_string())
-                        .join(&format!("{}.wav", &now.to_string()));
-                    writer
-                        .lock()
-                        .unwrap()
-                        .replace(Writer::build(&audio_path.to_str().expect("error"), spec));
 
                     if !is_no_transcription && !*is_converting.lock().unwrap() {
                         let is_converting_clone = Arc::clone(&is_converting);

@@ -29,6 +29,7 @@ mod module;
 use module::{
     action::{self, request_gpt_tool},
     agents,
+    audio::RecordingQuality,
     chat_online::ChatOnline,
     deleter::NoteDeleter,
     device::{self, Device},
@@ -235,25 +236,23 @@ fn has_microphone_permission_command(app_handle: AppHandle) -> bool {
 
 #[tauri::command]
 async fn execute_action_command(
-    tools_state: State<'_, ToolsState>,
     app_handle: AppHandle,
     note_id: u64,
 ) -> Result<(), String> {
-    let tools = tools_state.0.clone();
+    let tools = app_handle
+        .try_state::<ToolsState>()
+        .map(|state| state.0.clone())
+        .unwrap_or_default();
 
+    static ACTION_QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = ACTION_QUEUE.lock().await;
     tokio::task::spawn_blocking(move || {
-        if action::initialize_action(app_handle, note_id) {
-            let mut lock = action::SINGLETON_INSTANCE.lock().unwrap();
-            if let Some(singleton) = lock.as_mut() {
-                singleton.execute(tools);
-            }
-        } else {
-            println!("Action is already initialized and executing. Skipping.");
-        }
-        action::drop_action();
-    });
-
-    Ok(())
+        action::Action::new(app_handle, note_id)?
+            .execute(tools)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -266,11 +265,19 @@ fn start_command(
     note_id: u64,
     device_type: String, // microphone, desktop, both
     has_emotion: bool,
-) {
+) -> Result<(), String> {
     let mut lock = state.0.lock().unwrap();
+    if lock.is_some() {
+        return Err("すでに録音中です。".into());
+    }
     let (stop_record_tx, stop_record_rx) = unbounded();
     *lock = Some(stop_record_tx);
 
+    let quality = RecordingQuality::from_setting(
+        &Sqlite::new(app_handle.clone())
+            .read_setting("settingRecordingQuality")
+            .unwrap_or_default(),
+    );
     let app_handle_clone = app_handle.clone();
     if has_emotion {
         std::thread::spawn(move || {
@@ -285,6 +292,7 @@ fn start_command(
                 device_label,
                 speaker_language,
                 transcription_accuracy,
+                quality,
                 note_id,
                 stop_record_rx,
             );
@@ -293,6 +301,7 @@ fn start_command(
             record_desktop.start(
                 speaker_language,
                 transcription_accuracy,
+                quality,
                 note_id,
                 stop_record_rx,
                 None,
@@ -309,6 +318,7 @@ fn start_command(
                 record_desktop.start(
                     speaker_language_clone,
                     transcription_accuracy_clone,
+                    quality,
                     note_id,
                     stop_record_rx,
                     Some(stop_record_clone_tx),
@@ -318,11 +328,13 @@ fn start_command(
                 device_label,
                 speaker_language,
                 transcription_accuracy,
+                quality,
                 note_id,
                 stop_record_clone_rx.clone(),
             );
         }
     });
+    Ok(())
 }
 
 #[tauri::command]
@@ -564,7 +576,7 @@ async fn execute_mcp_tool_feature_command(
                     None => return Err("MCPHost not initialized".to_string()),
                 }
             };
-            let sqlite = Sqlite::new(app_handle);
+            let sqlite = Sqlite::new(app_handle.clone());
             let tool_execution_wrapper = sqlite.select_tool(speech_id).unwrap();
             let tool_execution = tool_execution_wrapper.tool_execution;
             let mut updated_cmds = Vec::new();
@@ -606,7 +618,8 @@ async fn execute_mcp_tool_feature_command(
             let id = tool_execution_wrapper.id;
             let note_id = tool_execution_wrapper.note_id;
             let question = tool_execution_wrapper.content;
-            let contents = sqlite.select_contents_by(note_id, id).unwrap();
+            let context = action::ActionContext::load(&app_handle, &sqlite, note_id, id)
+                .map_err(|error| error.to_string())?;
             let token = sqlite.select_whisper_token().unwrap();
             let updated_tools = sqlite.select_all_tools().unwrap();
             let survey_tool_enabled = sqlite.select_survey_tool_enabled().unwrap();
@@ -614,7 +627,7 @@ async fn execute_mcp_tool_feature_command(
             let result = request_gpt_tool(
                 tools_clone,
                 question,
-                contents,
+                context,
                 token,
                 Some(updated_cmds),
                 updated_tools,
@@ -723,8 +736,10 @@ fn execute_agent_command(
         }
 
         std::thread::spawn(move || {
-            let mut agent = agents::Agent::new(app_handle_clone, note_id, agent_for_thread.clone());
-            agent.start();
+            match agents::Agent::new(app_handle_clone, note_id, agent_for_thread.clone()) {
+                Ok(mut agent) => agent.start(),
+                Err(e) => eprintln!("Failed to initialize agent: {e}"),
+            }
 
             {
                 let mut map = is_executing_map_clone.lock().unwrap();
@@ -847,18 +862,33 @@ fn main() {
         })
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_clipboard::init())
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(
             tauri_plugin_sql::Builder::default()
                 .add_migrations(
                     "sqlite:speeches.db",
-                    vec![Migration {
-                        version: 1,
-                        description: "create speeches table",
-                        sql: include_str!("../migrations/001.sql"),
-                        kind: MigrationKind::Up,
-                    }],
+                    vec![
+                        Migration {
+                            version: 1,
+                            description: "create speeches table",
+                            sql: include_str!("../migrations/001.sql"),
+                            kind: MigrationKind::Up,
+                        },
+                        Migration {
+                            version: 2,
+                            description: "add custom providers and hotkey settings",
+                            sql: include_str!("../migrations/002.sql"),
+                            kind: MigrationKind::Up,
+                        },
+                        Migration {
+                            version: 3,
+                            description: "add action context and recording quality",
+                            sql: include_str!("../migrations/003.sql"),
+                            kind: MigrationKind::Up,
+                        },
+                    ],
                 )
                 .build(),
         )
@@ -905,6 +935,7 @@ fn main() {
         .manage(SynthesizeState(Default::default()))
         .manage(AgentsExecutionState::default())
         .manage(EmotionState::default())
+        .manage(module::hotkeys::Hotkeys::default())
         .invoke_handler(tauri::generate_handler![
             list_synthesize_models_command,
             synthesize_init_command,
@@ -948,6 +979,11 @@ fn main() {
             delete_agents_command,
             execute_agent_command,
             execute_emotion_command,
+            module::chat_provider::save_chat_providers_command,
+            module::chat_provider::list_custom_models_command,
+            module::export::export_note_audio_command,
+            module::hotkeys::load_hotkeys_command,
+            module::hotkeys::save_hotkey_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -4,7 +4,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use hound::{WavSpec, WavWriter};
+use chrono::Local;
+use hound::{SampleFormat, WavSpec, WavWriter};
+
+use super::audio::pcm_sample;
 
 pub struct Writer {}
 
@@ -24,43 +27,36 @@ impl Writer {
         }
     }
 
-    pub fn write_input_data<T, U>(input: &[T], writer: &WavWriterHandle)
-    where
-        T: cpal::Sample,
-        U: cpal::Sample + hound::Sample,
-    {
+    pub fn clip_name(desktop: bool) -> String {
+        let now = Local::now();
+        let source = if desktop { "_desktop" } else { "" };
+        format!(
+            "{}-{:09}{source}.wav",
+            now.timestamp(),
+            now.timestamp_subsec_nanos()
+        )
+    }
+
+    pub fn write_input_data<T: cpal::Sample>(input: &[T], channels: u16, writer: &WavWriterHandle) {
         if let Ok(mut guard) = writer.try_lock() {
-            if let Some(writer) = guard.as_mut() {
+            if let Some((writer, _)) = guard.as_mut() {
+                let spec = writer.spec();
+                let channels = usize::from(channels);
                 let mut silence_passed = false;
-                for &sample in input.iter() {
-                    let sample: U = cpal::Sample::from(&sample);
-                    if Self::to_float(&sample).abs() > 0.01 {
-                        silence_passed = true;
-                    }
+                for frame in input.chunks_exact(channels) {
+                    let sample =
+                        frame.iter().map(|sample| sample.to_f32()).sum::<f32>() / channels as f32;
+                    silence_passed |= sample.abs() > 0.01;
                     if silence_passed {
-                        writer.0.write_sample(sample).ok();
+                        match spec.sample_format {
+                            SampleFormat::Float => writer.write_sample(sample).ok(),
+                            SampleFormat::Int => writer
+                                .write_sample(pcm_sample(sample, spec.bits_per_sample))
+                                .ok(),
+                        };
                     }
                 }
             }
-        }
-    }
-
-    fn to_float<S: cpal::Sample>(sample: &S) -> f32 {
-        let sample_f32 = sample.to_f32();
-        let sample_i16_original = sample.to_i16();
-        let sample_i16_abs = sample_i16_original.saturating_abs();
-        let sample_u16 = sample.to_u16();
-    
-        let max_abs = sample_f32.abs()
-            .max(sample_i16_abs as f32)
-            .max(sample_u16 as f32);
-    
-        if max_abs == sample_f32.abs() {
-            sample_f32
-        } else if max_abs == sample_i16_abs as f32 {
-            sample_i16_original as f32 / i16::MAX as f32
-        } else {
-            (sample_u16 as f32 - u16::MAX as f32 / 2.0) / (u16::MAX as f32 / 2.0)
         }
     }
 

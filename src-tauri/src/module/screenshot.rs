@@ -68,43 +68,39 @@ fn normalized(filename: &str) -> String {
 }
 
 pub fn screenshot(id: u32, note_id: u64, app_handle: AppHandle) -> bool {
-    let windows = Window::all().unwrap();
-    let window = windows
-        .iter()
-        .filter_map(|w| if id != w.id().unwrap_or(0) { None } else { Some(w) })
-        .collect::<Vec<_>>()
-        .pop();
-
-    if let Some(window) = window {
-        let image = window.capture_image().unwrap();
-
-        let data_dir = app_handle.path().data_dir().unwrap_or(PathBuf::from("./"));
-        let now = &Local::now().timestamp();
-        let image_path = data_dir.join(BUNDLE_IDENTIFIER.to_string()).join(&format!(
-            "{}-{}.png",
-            normalized(window.title().unwrap_or("".to_string()).as_str()),
-            now.to_string()
-        ));
-        let image_path_clone = image_path.clone();
-
-        image.save(image_path).unwrap();
-
-        let speech = Sqlite::new(app_handle.clone()).save_speech(
-            "screenshot".to_string(),
-            *now as u64,
-            image_path_clone.to_str().unwrap().to_string(),
-            "".to_string(),
-            "manual".to_string(),
-            "manual".to_string(),
-            note_id,
-        );
-
-        app_handle
-            .emit("screenshotTaken", speech.unwrap())
-            .unwrap();
-
-        true
-    } else {
-        false
+    let Ok(windows) = Window::all() else {
+        return false;
+    };
+    let Some(window) = windows.iter().find(|window| window.id().ok() == Some(id)) else {
+        return false;
+    };
+    let Ok(image) = window.capture_image() else {
+        return false;
+    };
+    let data_dir = app_handle.path().data_dir().unwrap_or(PathBuf::from("./"));
+    let now = Local::now();
+    let image_path = data_dir.join(BUNDLE_IDENTIFIER).join(format!(
+        "{}-{}.png",
+        normalized(&window.title().unwrap_or_default()),
+        now.format("%s%.9f"),
+    ));
+    if image.save(&image_path).is_err() {
+        return false;
+    }
+    let speech = Sqlite::new(app_handle.clone()).save_speech(
+        "screenshot".to_string(),
+        now.timestamp() as u64,
+        image_path.to_string_lossy().into_owned(),
+        String::new(),
+        "manual".to_string(),
+        "manual".to_string(),
+        note_id,
+    );
+    match speech {
+        Ok(speech) => app_handle.emit("screenshotTaken", speech).is_ok(),
+        Err(_) => {
+            let _ = std::fs::remove_file(image_path);
+            false
+        }
     }
 }

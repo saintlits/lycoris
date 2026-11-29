@@ -59,6 +59,9 @@ which = "7.0.2"
 fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs" }
 tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "=2.2.0"
+tempfile = "3"
+base64 = "0.22"
 http-range = "0.1.5"
 
 [dependencies.tauri-plugin-sql]

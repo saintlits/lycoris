@@ -2,6 +2,7 @@ import { AtomEffect, atomFamily } from 'recoil'
 import DB from '../../lib/sqlite';
 import { SpeechHistoryType } from '../../type/SpeechHistory.type'
 import { invoke } from "@tauri-apps/api/core";
+import { toast } from "react-toastify";
 
 const sqliteEffect: (note_id:number) => AtomEffect<SpeechHistoryType[]> = 
   (note_id) => {
@@ -30,7 +31,9 @@ const sqliteEffect: (note_id:number) => AtomEffect<SpeechHistoryType[]> =
               await db.saveSpeech({...current, note_id}).then(async()=>{
                 await loadPersisted();
                 if (current.speech_type === "action") {
-                  invoke('execute_action_command', { noteId: current.note_id })
+                  void invoke('execute_action_command', { noteId: current.note_id }).catch(error => {
+                    toast.error(`アクションを実行できませんでした。 ${String(error)}`);
+                  });
                 }
             });
             }

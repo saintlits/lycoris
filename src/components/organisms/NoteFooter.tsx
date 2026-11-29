@@ -5,12 +5,21 @@ import { speechHistoryState } from '../../store/atoms/speechHistoryState'
 import { AppWindow } from '../molecules/AppWindow'
 import { ActionSet } from '../molecules/ActionSet'
 import { settingKeyState } from '../../store/atoms/settingKeyState'
+import { speechFilterState } from '../../store/atoms/speechFilterState'
 import { actionState } from '../../store/atoms/actionState'
 import { SettingModel } from '../molecules/SettingModel'
+import { activeCustomProviderState, chatAvailableState } from '../../store/atoms/chatProvidersState'
 
 type NoteFooterProps = {
     titleRef: React.RefObject<HTMLInputElement>
 }
+
+const actionContextLabels = {
+    speech: "発言",
+    memo: "メモ",
+    screenshot: "スクリーンショット",
+    action: "アクション",
+};
 
 const NoteFooter = (props: NoteFooterProps): JSX.Element => {
     const { titleRef } = props;
@@ -22,14 +31,19 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
     const [inputActionToolValue, setInputActionToolValue] = useState("")
     const [isMemo, setIsMemo] = useState(true)
     const settingKeyOpenai = useRecoilValue(settingKeyState("settingKeyOpenai"))
+    const chatAvailable = useRecoilValue(chatAvailableState)
+    const customProvider = useRecoilValue(activeCustomProviderState)
+    const allowTools = !!settingKeyOpenai && !customProvider
     const selectedNote = useRecoilValue(selectedNoteState)
     const setHistories = useSetRecoilState(speechHistoryState(selectedNote!.note_id))
-    const targetAction = useRecoilValue(actionState)
+    const actionContext = useRecoilValue(speechFilterState)
+    const selectedAction = useRecoilValue(actionState)
+    const targetAction = selectedAction === "ツール" && !allowTools ? "チャット" : selectedAction
     const settingKey = useRecoilValue(settingKeyState("settingModel"))
     const dialogRef = useRef<HTMLDialogElement>(null)
     const update = (type: "memo" | "action", action_type?: "chat" | "suggest" | "tool") => {
         if (type === "memo") {
-            if (inputValue === "") {
+            if (inputValue.trim() === "") {
                 return
             }
             setHistories(prev =>
@@ -47,13 +61,14 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
             setInputValue("")
         } else if (type === "action") {
             if (action_type === "chat") {
-                if (inputActionChatValue === "") {
+                if (inputActionChatValue.trim() === "") {
                     return
                 }
                 setHistories(prev =>
                     [...prev, {
                         speech_type: "action",
                         action_type: "chat",
+                        action_context: actionContext,
                         created_at_unixtime: Math.floor(new Date().getTime() / 1000),
                         content: inputActionChatValue,
                         wav: "",
@@ -69,6 +84,7 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
                     [...prev, {
                         speech_type: "action",
                         action_type: "suggest",
+                        action_context: actionContext,
                         created_at_unixtime: Math.floor(new Date().getTime() / 1000),
                         content: "",
                         wav: "",
@@ -78,13 +94,14 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
                     }]
                 )
             } else if (action_type === "tool") {
-                if (inputActionToolValue === "") {
+                if (inputActionToolValue.trim() === "") {
                     return
                 }
                 setHistories(prev =>
                     [...prev, {
                         speech_type: "action",
                         action_type: "tool",
+                        action_context: actionContext,
                         created_at_unixtime: Math.floor(new Date().getTime() / 1000),
                         content: inputActionToolValue,
                         wav: "",
@@ -98,25 +115,13 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
             }
         }
     };
-    const clear = (type: "memo" | "action", action_type: undefined | "chat" | "tool", e: KeyboardEvent<HTMLTextAreaElement>) => {
-        if (e.key === 'Enter' && e.currentTarget.value === "\n") {
-            if (type === "memo") {
-                setInputValue("")
-            } else if (type === "action") {
-                if (action_type === "chat") {
-                    setInputActionChatValue("")
-                } else {
-                    setInputActionToolValue("")
-                }
-            }
+    const enter = (type: "memo" | "action", actionType: undefined | "chat" | "tool", event: KeyboardEvent<HTMLTextAreaElement>) => {
+        if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) {
+            return;
         }
-    }
-    const enter = async (type: "memo" | "action", action_type: undefined | "chat" | "tool", e: KeyboardEvent<HTMLTextAreaElement>) => {
-        if (!(e.shiftKey && e.key === 'Enter')) {
-            return
-        }
-        update(type, action_type);
-    }
+        event.preventDefault();
+        if (!event.repeat) update(type, actionType);
+    };
 
     useEffect(() => {
         if (inputEl.current && (document.activeElement !== titleRef.current)) {
@@ -136,14 +141,14 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
                 <a className={"tab tab-xs" + (isMemo ? " tab-active" : "")}
                     onClick={() => { setIsMemo(true); }}
                 >メモ</a>
-                <a className={"tab tab-xs" + (isMemo ? "" : " tab-active") + (settingKeyOpenai === "" ? " hidden" : "")}
+                <a className={"tab tab-xs" + (isMemo ? "" : " tab-active") + (chatAvailable ? "" : " hidden")}
                     onClick={() => { setIsMemo(false); }}
                 >各種アクション</a>
             </div>
             {isMemo && <>
                 <div className={"flex-1 flex flex-col mr-2 relative"}>
-                    <textarea value={inputValue} rows={3} ref={inputEl} placeholder="書き留めたいこと…" className="scrollbar-transparent pr-16 resize-none leading-6 rounded-2xl flex-1 w-full textarea textarea-bordered bg-white focus:outline-none" onKeyDown={e => enter("memo", undefined, e)} onKeyUp={e => clear("memo", undefined, e)} onChange={(e) => setInputValue(e.target.value)} />
-                    <button disabled={inputValue === ""} className="w-12 h-12 absolute bottom-0 right-0 mb-5 mr-2 btn bg-white border border-solid border-neutral-300 text-primary" onClick={() => update("memo")}>
+                    <textarea value={inputValue} rows={3} ref={inputEl} placeholder="書き留めたいこと…" className="scrollbar-transparent pr-16 resize-none leading-6 rounded-2xl flex-1 w-full textarea textarea-bordered bg-white focus:outline-none" onKeyDown={e => enter("memo", undefined, e)} onChange={(e) => setInputValue(e.target.value)} />
+                    <button disabled={inputValue.trim() === ""} className="w-12 h-12 absolute bottom-0 right-0 mb-5 mr-2 btn bg-white border border-solid border-neutral-300 text-primary" onClick={() => update("memo")}>
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5">
                             <path fillRule="evenodd" d="M7.793 2.232a.75.75 0 0 1-.025 1.06L3.622 7.25h10.003a5.375 5.375 0 0 1 0 10.75H10.75a.75.75 0 0 1 0-1.5h2.875a3.875 3.875 0 0 0 0-7.75H3.622l4.146 3.957a.75.75 0 0 1-1.036 1.085l-5.5-5.25a.75.75 0 0 1 0-1.085l5.5-5.25a.75.75 0 0 1 1.06.025Z" clipRule="evenodd" />
                         </svg>
@@ -155,8 +160,8 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
             </>}
             {!isMemo && targetAction === "チャット" &&
                 <div className={"flex-1 flex flex-col mr-2 relative"}>
-                    <textarea value={inputActionChatValue} rows={3} ref={inputActionChatEl} placeholder="今回の記録を活用し、アシスタントにやってもらいたいこと…" className="scrollbar-transparent pr-16 resize-none leading-6 rounded-2xl flex-1 w-full textarea textarea-bordered bg-white focus:outline-none" onKeyDown={e => enter("action", "chat", e)} onKeyUp={e => clear("action", "chat", e)} onChange={(e) => setInputActionChatValue(e.target.value)} />
-                    <button disabled={inputActionChatValue === ""} className="w-12 h-12 absolute bottom-0 right-0 mb-5 mr-2 btn bg-white border border-solid border-neutral-300 text-primary" onClick={() => update("action", "chat")}>
+                    <textarea value={inputActionChatValue} rows={3} ref={inputActionChatEl} placeholder="今回の記録を活用し、アシスタントにやってもらいたいこと…" className="scrollbar-transparent pr-16 resize-none leading-6 rounded-2xl flex-1 w-full textarea textarea-bordered bg-white focus:outline-none" onKeyDown={e => enter("action", "chat", e)} onChange={(e) => setInputActionChatValue(e.target.value)} />
+                    <button disabled={inputActionChatValue.trim() === ""} className="w-12 h-12 absolute bottom-0 right-0 mb-5 mr-2 btn bg-white border border-solid border-neutral-300 text-primary" onClick={() => update("action", "chat")}>
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5">
                             <path fillRule="evenodd" d="M7.793 2.232a.75.75 0 0 1-.025 1.06L3.622 7.25h10.003a5.375 5.375 0 0 1 0 10.75H10.75a.75.75 0 0 1 0-1.5h2.875a3.875 3.875 0 0 0 0-7.75H3.622l4.146 3.957a.75.75 0 0 1-1.036 1.085l-5.5-5.25a.75.75 0 0 1 0-1.085l5.5-5.25a.75.75 0 0 1 1.06.025Z" clipRule="evenodd" />
                         </svg>
@@ -198,8 +203,8 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
             }
             {!isMemo && targetAction === "ツール" &&
                 <div className={"flex-1 flex flex-col mr-2 relative"}>
-                    <textarea value={inputActionToolValue} rows={3} ref={inputActionToolEl} placeholder="今回の記録とツールを活用し、アシスタントにやってもらいたいこと…" className="scrollbar-transparent pr-16 resize-none leading-6 rounded-2xl flex-1 w-full textarea textarea-bordered bg-white focus:outline-none" onKeyDown={e => enter("action", "tool", e)} onKeyUp={e => clear("action", "tool", e)} onChange={(e) => setInputActionToolValue(e.target.value)} />
-                    <button disabled={inputActionToolValue === ""} className="w-12 h-12 absolute bottom-0 right-0 mb-5 mr-2 btn bg-white border border-solid border-neutral-300 text-primary" onClick={() => update("action", "tool")}>
+                    <textarea value={inputActionToolValue} rows={3} ref={inputActionToolEl} placeholder="今回の記録とツールを活用し、アシスタントにやってもらいたいこと…" className="scrollbar-transparent pr-16 resize-none leading-6 rounded-2xl flex-1 w-full textarea textarea-bordered bg-white focus:outline-none" onKeyDown={e => enter("action", "tool", e)} onChange={(e) => setInputActionToolValue(e.target.value)} />
+                    <button disabled={inputActionToolValue.trim() === ""} className="w-12 h-12 absolute bottom-0 right-0 mb-5 mr-2 btn bg-white border border-solid border-neutral-300 text-primary" onClick={() => update("action", "tool")}>
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5">
                             <path fillRule="evenodd" d="M7.793 2.232a.75.75 0 0 1-.025 1.06L3.622 7.25h10.003a5.375 5.375 0 0 1 0 10.75H10.75a.75.75 0 0 1 0-1.5h2.875a3.875 3.875 0 0 0 0-7.75H3.622l4.146 3.957a.75.75 0 0 1-1.036 1.085l-5.5-5.25a.75.75 0 0 1 0-1.085l5.5-5.25a.75.75 0 0 1 1.06.025Z" clipRule="evenodd" />
                         </svg>
@@ -208,17 +213,22 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
             }
             {!isMemo &&
                 <div className={"flex flex-col items-center w-52" + (isMemo ? " hidden" : "")}>
-                    <ActionSet />
+                    <p className="mb-1 text-xs text-gray-600">
+                        参照範囲 {actionContext ? actionContextLabels[actionContext] : "全て"}
+                    </p>
+                    <ActionSet allowTools={allowTools} />
                     {targetAction === "チャット" &&
                         <div className="flex items-center absolute right-2 bottom-2 bg-base-100 border border-base-200 rounded-lg px-[3px] py-[2px] text-black/60 text-xs hover:shadow-inner shadow-sm cursor-pointer"
                             onClick={((e) => {
                                 e.stopPropagation();
-                                dialogRef.current?.showModal();
+                                if (!customProvider) dialogRef.current?.showModal();
                             })}>
                             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="size-3">
                                 <path d="M6.5 2.25a.75.75 0 0 0-1.5 0v3a.75.75 0 0 0 1.5 0V4.5h6.75a.75.75 0 0 0 0-1.5H6.5v-.75ZM11 6.5a.75.75 0 0 0-1.5 0v3a.75.75 0 0 0 1.5 0v-.75h2.25a.75.75 0 0 0 0-1.5H11V6.5ZM5.75 10a.75.75 0 0 1 .75.75v.75h6.75a.75.75 0 0 1 0 1.5H6.5v.75a.75.75 0 0 1-1.5 0v-3a.75.75 0 0 1 .75-.75ZM2.75 7.25H8.5v1.5H2.75a.75.75 0 0 1 0-1.5ZM4 3H2.75a.75.75 0 0 0 0 1.5H4V3ZM2.75 11.5H4V13H2.75a.75.75 0 0 1 0-1.5Z" />
                             </svg>
-                            <button className="ml-1">{settingKey}</button>
+                            {customProvider
+                                ? <span className="ml-1 max-w-40 truncate" title={customProvider.model}>{customProvider.model}</span>
+                                : <button className="ml-1">{settingKey}</button>}
                             <dialog
                                 ref={dialogRef}
                                 className="modal cursor-default"

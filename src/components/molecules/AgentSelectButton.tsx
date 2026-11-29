@@ -1,7 +1,7 @@
 import { useRef } from 'react';
 import logo from "../../assets/lycoris-logo.png";
 import { useRecoilState, useRecoilValue } from 'recoil';
-import { settingKeyState } from '../../store/atoms/settingKeyState';
+import { chatAvailableState } from '../../store/atoms/chatProvidersState';
 import { MultiSelect, Option } from "./MultiSelect";
 import { recordState } from '../../store/atoms/recordState';
 import { tracingState } from '../../store/atoms/tracingState';
@@ -17,8 +17,7 @@ const AgentSelectButton = (props: AgentSelectButtonProps): JSX.Element => {
     const { agents } = props;
     const isRecording = useRecoilValue(recordState);
     const isTracing = useRecoilValue(tracingState);
-    const settingKeyOpenai = useRecoilValue(settingKeyState("settingKeyOpenai"));
-    const isOpenaiKeySet = settingKeyOpenai !== "";
+    const chatAvailable = useRecoilValue(chatAvailableState);
     const dialogRef = useRef<HTMLDialogElement>(null);
     const transcriptionAccuracy = useRecoilValue(transcriptionAccuracyState);
 
@@ -29,12 +28,12 @@ const AgentSelectButton = (props: AgentSelectButtonProps): JSX.Element => {
 
     return (
         <>
-            <button className={`btn bg-white border border-solid border-neutral-300 text-[#2cc440] group transition-all duration-300 ease-in-out w-14 hover:w-40 flex items-center justify-center relative ${(isOpenaiKeySet && agents.length > 0) ? "" : "hidden"}`}
+            <button className={`btn bg-white border border-solid border-neutral-300 text-[#2cc440] group transition-all duration-300 ease-in-out w-14 hover:w-40 flex items-center justify-center relative ${(chatAvailable && agents.length > 0) ? "" : "hidden"}`}
                 onClick={((e) => {
                     e.stopPropagation();
                     dialogRef.current?.showModal();
                 })}
-                disabled={!isOpenaiKeySet || isRecording || isTracing || transcriptionAccuracy === "off"}>
+                disabled={!chatAvailable || isRecording || isTracing || transcriptionAccuracy === "off"}>
                 <img src={logo} alt="select agent" className='w-6 absolute left-1/2 -translate-x-1/2 group-hover:left-6 transition-all duration-300' />
                 <span className="opacity-0 group-hover:opacity-100 transition-[opacity] duration-300 ease-in whitespace-nowrap ml-8">エージェント選択</span>
                 <div className={`badge absolute top-[-6px] right-[-12px] ${agentSelected.length === 0 ? "hidden" : ""}`}>{agentSelected?.length}</div>
