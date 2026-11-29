@@ -127,6 +127,31 @@ impl Sqlite {
         Self { conn }
     }
 
+    /// is_downloaded = 1 のモデルのうち、`exists` が false を返すものを未ダウンロードに戻す。
+    /// 戻り値はリセットしたモデル名の一覧。
+    pub fn reset_missing_models<F: Fn(&str, &str) -> Option<bool>>(
+        &self,
+        exists: F,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model_name, model_type FROM models WHERE is_downloaded = 1")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut reset = Vec::new();
+        for (name, model_type) in rows {
+            if exists(&name, &model_type) == Some(false) {
+                self.conn.execute(
+                    "UPDATE models SET is_downloaded = 0 WHERE model_name = ?1 AND model_type = ?2",
+                    params![name, model_type],
+                )?;
+                reset.push(format!("{}:{}", model_type, name));
+            }
+        }
+        Ok(reset)
+    }
+
     pub fn select_all_tools(&self) -> Result<HashMap<String, ToolConfig>, rusqlite::Error> {
         let mut stmt = self
             .conn

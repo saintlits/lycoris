@@ -4232,6 +4232,7 @@ name = "lycoris"
 version = "0.9.35"
 dependencies = [
  "base64 0.22.1",
+ "block2 0.6.1",
  "chrono",
  "core-graphics",
  "core-media-rs",

@@ -13,7 +13,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "debug:rs": "RUST_BACKTRACE=1 tauri dev --verbose"
+    "debug:rs": "RUST_BACKTRACE=1 tauri dev --verbose",
+    "build:mac": "scripts/build-macos.sh"
   },
   "dependencies": {
     "@szhsin/react-menu": "^4.4.0",

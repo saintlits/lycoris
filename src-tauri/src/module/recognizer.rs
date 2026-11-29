@@ -15,13 +15,18 @@ struct PartialText {
 pub struct MyRecognizer {}
 
 impl MyRecognizer {
-    pub fn build(app_handle: AppHandle, speaker_language: String, sample_rate: f32) -> Recognizer {
-        let model_path = app_handle
+    pub fn model_path(app_handle: &AppHandle, speaker_language: &str) -> Option<std::path::PathBuf> {
+        app_handle
             .path()
             .resolve(
                 format!("resources/vosk-model-{}", speaker_language),
                 BaseDirectory::Resource,
             )
+            .ok()
+    }
+
+    pub fn build(app_handle: AppHandle, speaker_language: String, sample_rate: f32) -> Recognizer {
+        let model_path = Self::model_path(&app_handle, &speaker_language)
             .unwrap()
             .to_string_lossy()
             .to_string();

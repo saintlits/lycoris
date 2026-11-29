@@ -12,7 +12,7 @@ pub mod model_type_sbv2;
 pub mod model_type_vosk;
 pub mod model_type_whisper;
 pub mod permissions;
-mod recognizer;
+pub mod recognizer;
 pub mod record;
 pub mod record_desktop;
 pub mod screenshot;

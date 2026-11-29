@@ -49,6 +49,7 @@ use module::{
     model_type_whisper::ModelTypeWhisper,
     online_llm_client::{ApprovedResult, OnlineLLMClient},
     permissions,
+    recognizer::MyRecognizer,
     record::Record,
     record_desktop::RecordDesktop,
     screenshot::{self, AppWindow},
@@ -230,8 +231,11 @@ fn has_screen_capture_permission_command(app_handle: AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn has_microphone_permission_command(app_handle: AppHandle) -> bool {
-    permissions::has_microphone_permission(app_handle)
+async fn has_microphone_permission_command(app_handle: AppHandle) -> bool {
+    // 許可ダイアログの回答を待つのでメインスレッド外で実行する
+    tauri::async_runtime::spawn_blocking(move || permissions::has_microphone_permission(app_handle))
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -269,6 +273,20 @@ fn start_command(
     let mut lock = state.0.lock().unwrap();
     if lock.is_some() {
         return Err("すでに録音中です。".into());
+    }
+    // モデルが無いと録音スレッドが panic し、UI が「録音準備中」のまま止まるため先に確認する
+    let has_vosk_model = MyRecognizer::model_path(&app_handle, &speaker_language)
+        .map(|p| p.is_dir())
+        .unwrap_or(false);
+    if !has_vosk_model {
+        let _ = Sqlite::new(app_handle.clone())
+            .reset_missing_models(|name, model_type| {
+                (model_type == "vosk" && name == speaker_language).then_some(false)
+            });
+        return Err(format!(
+            "音声認識モデル (vosk-model-{}) が見つかりません。設定画面から再ダウンロードしてください。",
+            speaker_language
+        ));
     }
     let (stop_record_tx, stop_record_rx) = unbounded();
     *lock = Some(stop_record_tx);
@@ -908,6 +926,25 @@ fn main() {
             app.manage(RuntimeState(runtime.clone()));
             app.manage(MCPHostState(Arc::new(Mutex::new(None))));
             let app_handle = app.handle();
+            // ダウンロード済みとして記録されているが実ファイルが無いモデルを未ダウンロードに戻す
+            // (モデルはアプリバンドル内に保存されるため、アプリを置き換えると消える)
+            {
+                let resource = |rel: String| {
+                    app_handle.path().resolve(rel, BaseDirectory::Resource).ok()
+                };
+                let result = Sqlite::new(app_handle.clone()).reset_missing_models(|name, model_type| {
+                    match model_type {
+                        "vosk" => resource(format!("resources/vosk-model-{}", name)).map(|p| p.is_dir()),
+                        "whisper" => resource(format!("resources/whisper/ggml-{}.bin", name)).map(|p| p.is_file()),
+                        _ => None,
+                    }
+                });
+                match result {
+                    Ok(reset) if !reset.is_empty() => println!("missing models reset: {:?}", reset),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("Failed to check downloaded models: {:?}", e),
+                }
+            }
             runtime.block_on(async {
                 let sqlite = Sqlite::new(app_handle.clone());
                 if let Err(e) = sqlite.ensure_tools_table_exists() {
