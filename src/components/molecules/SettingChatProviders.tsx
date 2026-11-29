@@ -1,10 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { FormEvent, useState } from "react";
 import { useRecoilState } from "recoil";
+import clipboard from "tauri-plugin-clipboard-api";
 import { ChatProviders, CustomProvider, chatProvidersState } from "../../store/atoms/chatProvidersState";
 
 const emptyProvider = { id: "", name: "", baseUrl: "", apiKey: "", model: "" };
 const inputClass = "input input-bordered input-sm w-full";
+const claudeLoginCommand = "claude auth login";
 
 const SettingChatProviders = (): JSX.Element => {
     const [settings, setSettings] = useRecoilState(chatProvidersState);
@@ -54,9 +56,9 @@ const SettingChatProviders = (): JSX.Element => {
                 id: draft.id || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-"),
                 name: draft.name.trim(),
                 kind: draft.kind,
-                thinking: draft.kind === "claude" ? undefined : draft.thinking,
+                thinking: isCompatible ? draft.thinking : undefined,
                 baseUrl: draft.baseUrl.trim(),
-                apiKey: draft.apiKey.trim(),
+                apiKey: isClaudeCode ? "" : draft.apiKey.trim(),
                 model: draft.model.trim(),
             };
             const providers = draft.id
@@ -67,9 +69,12 @@ const SettingChatProviders = (): JSX.Element => {
         });
     };
 
+    const isClaudeCode = draft?.kind === "claudeCode";
+    const isCompatible = !draft?.kind || draft.kind === "openAiCompatible";
+
     return (
         <div className="space-y-4">
-            <p className="text-sm">Claude や oMLX などの OpenAI 互換サーバーを登録できます。選択したモデルはチャット、発話サジェスト、エージェントに使われます。</p>
+            <p className="text-sm">Claude や oMLX などを登録できます。選択したモデルはチャット、発話サジェスト、エージェントに使われます。</p>
             <label className="flex flex-wrap gap-2 items-center">
                 利用するプロバイダー
                 <select className="select select-bordered select-sm" value={settings.activeId ?? ""} disabled={busy} onChange={event => {
@@ -93,32 +98,45 @@ const SettingChatProviders = (): JSX.Element => {
                 <form className="space-y-3 rounded-lg border p-4" onSubmit={submit}>
                     <fieldset disabled={busy} className="space-y-3">
                         <label className="block space-y-1">
-                            <span>API の種類</span>
+                            <span>接続方法</span>
                             <select className="select select-bordered select-sm w-full" value={draft.kind ?? "openAiCompatible"} onChange={event => {
                                 const kind = event.target.value as CustomProvider["kind"];
-                                edit({ ...draft, kind, baseUrl: "", apiKey: "", model: "", thinking: undefined });
+                                edit({ ...draft, kind, baseUrl: "", apiKey: "", model: kind === "claudeCode" ? "sonnet" : "", thinking: undefined });
                             }}>
                                 <option value="openAiCompatible">OpenAI 互換（oMLX など）</option>
-                                <option value="claude">Claude（Anthropic）</option>
+                                <option value="claude">Claude（API キー）</option>
+                                <option value="claudeCode">Claude Code（サブスクリプション）</option>
                             </select>
                         </label>
                         <label className="block space-y-1">
                             <span>プロバイダー名</span>
-                            <input className={inputClass} value={draft.name} onChange={event => update("name", event.target.value)} required placeholder="oMLX" />
+                            <input className={inputClass} value={draft.name} onChange={event => update("name", event.target.value)} required placeholder={isCompatible ? "oMLX" : "Claude"} />
                         </label>
-                        {draft.kind !== "claude" && <label className="block space-y-1">
+                        {isCompatible && <label className="block space-y-1">
                             <span>Base URL</span>
                             <input className={inputClass} type="url" value={draft.baseUrl} onChange={event => update("baseUrl", event.target.value)} required placeholder="http://127.0.0.1:8000/v1" />
                         </label>}
-                        <label className="block space-y-1">
+                        {isClaudeCode ? <div className="space-y-2 text-sm">
+                            <p>最新版の <a className="link link-primary" href="https://code.claude.com/docs/en/quickstart" target="_blank" rel="noreferrer">Claude Code</a> をインストールし、ターミナルで <code>{claudeLoginCommand}</code> を実行してください。ブラウザーで Claude Pro などの有料アカウントにログインします。</p>
+                            <div className="flex flex-wrap gap-2">
+                                <button type="button" className="btn btn-sm" onClick={() => void run(async () => {
+                                    await clipboard.writeText(claudeLoginCommand);
+                                    setMessage("ログインコマンドをコピーしました。");
+                                })}>ログインコマンドをコピー</button>
+                                <button type="button" className="btn btn-sm" onClick={() => void run(async () => {
+                                    await invoke("check_claude_code_auth_command");
+                                    setMessage("Claude のサブスクリプションでログイン済みです。");
+                                })}>ログイン状態を確認</button>
+                            </div>
+                        </div> : <label className="block space-y-1">
                             <span>{draft.kind === "claude" ? "Anthropic API キー" : "API キー（任意）"}</span>
                             <input className={inputClass} type="password" autoComplete="off" value={draft.apiKey} required={draft.kind === "claude"} onChange={event => update("apiKey", event.target.value)} />
-                        </label>
+                        </label>}
                         <label className="block space-y-1">
-                            <span>モデル ID</span>
+                            <span>{isClaudeCode ? "モデル名またはモデル ID" : "モデル ID"}</span>
                             <input className={inputClass} value={draft.model} onChange={event => update("model", event.target.value)} required />
                         </label>
-                        <div className="flex flex-wrap items-center gap-2">
+                        {!isClaudeCode && <div className="flex flex-wrap items-center gap-2">
                             <button type="button" className="btn btn-sm" disabled={draft.kind === "claude" ? !draft.apiKey.trim() : !draft.baseUrl.trim()} onClick={() => void run(async () => {
                                 setModels([]);
                                 const list = await invoke<string[]>("list_custom_models_command", { baseUrl: draft.baseUrl, apiKey: draft.apiKey, kind: draft.kind ?? "openAiCompatible" });
@@ -131,8 +149,8 @@ const SettingChatProviders = (): JSX.Element => {
                                     {models.map(model => <option key={model}>{model}</option>)}
                                 </select>
                             )}
-                        </div>
-                        {draft.kind !== "claude" && <label className="block space-y-1">
+                        </div>}
+                        {isCompatible && <label className="block space-y-1">
                             <span>思考レベル（oMLX 対応モデル）</span>
                             <select className="select select-bordered select-sm w-full" value={draft.thinking ?? "default"} onChange={event => update("thinking", event.target.value)}>
                                 <option value="default">モデルの既定値</option>

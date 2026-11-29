@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
-use super::sqlite::Sqlite;
+use super::{claude_code, sqlite::Sqlite};
 
 const SETTING: &str = "settingChatProviders";
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1/";
@@ -18,6 +18,7 @@ pub enum ProviderKind {
     #[default]
     OpenAiCompatible,
     Claude,
+    ClaudeCode,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -67,8 +68,13 @@ struct CustomProvider {
     model: String,
 }
 
+enum ChatEndpoint {
+    Http(Url),
+    ClaudeCode,
+}
+
 pub struct ChatProvider {
-    base_url: Url,
+    endpoint: ChatEndpoint,
     api_key: String,
     model: Option<String>,
     kind: ProviderKind,
@@ -87,7 +93,7 @@ impl ChatProvider {
                 .find(|p| p.id == active_id)
                 .ok_or("利用するプロバイダーを選び直してください。")?;
             return Ok(Self {
-                base_url: provider_base_url(custom.kind, &custom.base_url)?,
+                endpoint: provider_endpoint(custom.kind, &custom.base_url)?,
                 api_key: custom.api_key,
                 model: Some(custom.model),
                 kind: custom.kind,
@@ -96,7 +102,9 @@ impl ChatProvider {
         }
 
         Ok(Self {
-            base_url: Url::parse(OPENAI_BASE_URL).expect("valid OpenAI base URL"),
+            endpoint: ChatEndpoint::Http(
+                Url::parse(OPENAI_BASE_URL).expect("valid OpenAI base URL"),
+            ),
             api_key: openai_key,
             model: None,
             kind: ProviderKind::OpenAiCompatible,
@@ -124,20 +132,23 @@ impl ChatProvider {
         &self,
         mut body: Value,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        let ChatEndpoint::Http(base_url) = &self.endpoint else {
+            return Ok(claude_code::complete_text(claude_body(&body)?).await?);
+        };
         let client = if self.is_custom() {
             custom_client(Duration::from_secs(300))?
         } else {
             Client::new()
         };
         let request = if self.kind == ProviderKind::Claude {
-            claude_auth(client.post(self.base_url.join("messages")?), &self.api_key)
+            claude_auth(client.post(base_url.join("messages")?), &self.api_key)
                 .json(&claude_body(&body)?)
         } else {
             if let Some(kwargs) = self.thinking.template_kwargs() {
                 body["chat_template_kwargs"] = kwargs;
             }
             with_api_key(
-                client.post(self.base_url.join("chat/completions")?),
+                client.post(base_url.join("chat/completions")?),
                 &self.api_key,
             )
             .json(&body)
@@ -224,10 +235,13 @@ fn claude_auth(request: RequestBuilder, api_key: &str) -> RequestBuilder {
         .header("anthropic-version", CLAUDE_VERSION)
 }
 
-fn provider_base_url(kind: ProviderKind, value: &str) -> Result<Url, String> {
+fn provider_endpoint(kind: ProviderKind, value: &str) -> Result<ChatEndpoint, String> {
     match kind {
-        ProviderKind::Claude => Ok(Url::parse(CLAUDE_BASE_URL).expect("valid Claude base URL")),
-        ProviderKind::OpenAiCompatible => parse_base_url(value),
+        ProviderKind::Claude => Ok(ChatEndpoint::Http(
+            Url::parse(CLAUDE_BASE_URL).expect("valid Claude base URL"),
+        )),
+        ProviderKind::OpenAiCompatible => parse_base_url(value).map(ChatEndpoint::Http),
+        ProviderKind::ClaudeCode => Ok(ChatEndpoint::ClaudeCode),
     }
 }
 
@@ -283,9 +297,14 @@ pub fn save_chat_providers_command(
         {
             return Err("プロバイダー名とモデル ID を入力してください。".into());
         }
-        provider_base_url(provider.kind, &provider.base_url)?;
+        provider_endpoint(provider.kind, &provider.base_url)?;
         if provider.kind == ProviderKind::Claude && provider.api_key.trim().is_empty() {
             return Err("Claude の API キーを入力してください。".into());
+        }
+        if provider.kind == ProviderKind::ClaudeCode && !provider.api_key.is_empty() {
+            return Err(
+                "Claude Code のサブスクリプション認証には API キーを指定できません。".into(),
+            );
         }
     }
     if settings
@@ -318,9 +337,10 @@ pub async fn list_custom_models_command(
     kind: Option<ProviderKind>,
 ) -> Result<Vec<String>, String> {
     let kind = kind.unwrap_or_default();
-    let url = provider_base_url(kind, &base_url)?
-        .join("models")
-        .map_err(|e| e.to_string())?;
+    let ChatEndpoint::Http(base_url) = provider_endpoint(kind, &base_url)? else {
+        return Err("Claude Code で利用するモデル名またはモデル ID を入力してください。".into());
+    };
+    let url = base_url.join("models").map_err(|e| e.to_string())?;
     let client = custom_client(Duration::from_secs(12)).map_err(|e| e.to_string())?;
     let request = if kind == ProviderKind::Claude {
         claude_auth(client.get(url), api_key.trim()).query(&[("limit", 1000)])

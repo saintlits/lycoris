@@ -981,6 +981,7 @@ fn main() {
             execute_emotion_command,
             module::chat_provider::save_chat_providers_command,
             module::chat_provider::list_custom_models_command,
+            module::claude_code::check_claude_code_auth_command,
             module::export::export_note_audio_command,
             module::hotkeys::load_hotkeys_command,
             module::hotkeys::save_hotkey_command,

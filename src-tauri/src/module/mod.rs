@@ -2,6 +2,7 @@ pub mod action;
 pub mod audio;
 pub mod chat_online;
 pub mod chat_provider;
+pub mod claude_code;
 pub mod deleter;
 pub mod device;
 pub mod downloader;

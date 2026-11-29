@@ -5,7 +5,7 @@ import { settingKeyState } from "./settingKeyState";
 export type CustomProvider = {
     id: string;
     name: string;
-    kind?: "openAiCompatible" | "claude";
+    kind?: "openAiCompatible" | "claude" | "claudeCode";
     thinking?: "default" | "off" | "low" | "medium" | "high" | "max";
     baseUrl: string;
     apiKey: string;
