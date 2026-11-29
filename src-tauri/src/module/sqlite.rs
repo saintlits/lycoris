@@ -1,5 +1,5 @@
 use crate::BUNDLE_IDENTIFIER;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 use std::{collections::HashMap, path::PathBuf};
@@ -32,6 +32,26 @@ pub struct Agent {
     pub role_prompt: String,
     pub tool_list: String,
     pub ref_recent_conversation: u16,
+    /// 空文字: 全体設定のプロバイダーに従う / "openai": OpenAI / それ以外: カスタムプロバイダー ID
+    pub provider_id: String,
+    /// 空文字: プロバイダーの既定モデル
+    pub model: String,
+}
+
+const AGENT_COLUMNS: &str = "id, name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation, COALESCE(provider_id, ''), COALESCE(model, '')";
+
+fn agent_from_row(row: &rusqlite::Row) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        has_workspace: row.get(2)?,
+        mode: row.get(3)?,
+        role_prompt: row.get(4)?,
+        tool_list: row.get(5)?,
+        ref_recent_conversation: row.get(6)?,
+        provider_id: row.get(7)?,
+        model: row.get(8)?,
+    })
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -305,43 +325,19 @@ impl Sqlite {
     }
 
     pub fn select_agent(&self, agent_name: String) -> Result<Agent, rusqlite::Error> {
-        let mut stmt = self.conn.prepare("SELECT id, name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation FROM agents WHERE name = ?1").unwrap();
-        let params: Vec<&dyn rusqlite::ToSql> = vec![&agent_name];
-
-        let results = stmt
-            .query_map(params.as_slice(), |row| {
-                Ok(Agent {
-                    id: row.get_unwrap(0),
-                    name: row.get_unwrap(1),
-                    has_workspace: row.get_unwrap(2),
-                    mode: row.get_unwrap(3),
-                    role_prompt: row.get_unwrap(4),
-                    tool_list: row.get_unwrap(5),
-                    ref_recent_conversation: row.get_unwrap(6),
-                })
-            })?
-            .collect::<Result<Vec<_>, rusqlite::Error>>()?;
-        Ok(results[0].clone())
+        self.conn.query_row(
+            &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE name = ?1"),
+            params![agent_name],
+            agent_from_row,
+        )
     }
 
     pub fn select_all_agents(&self) -> Result<Vec<Agent>, rusqlite::Error> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation FROM agents")
-            .unwrap();
+            .prepare(&format!("SELECT {AGENT_COLUMNS} FROM agents"))?;
         let results = stmt
-            .query_map(params![], |row| {
-                Ok(Agent {
-                    id: row.get_unwrap(0),
-                    name: row.get_unwrap(1),
-                    has_workspace: row.get_unwrap(2),
-                    mode: row.get_unwrap(3),
-                    role_prompt: row.get_unwrap(4),
-                    tool_list: row.get_unwrap(5),
-                    ref_recent_conversation: row.get_unwrap(6),
-                })
-            })
-            .unwrap()
+            .query_map(params![], agent_from_row)?
             .collect::<Result<Vec<_>, rusqlite::Error>>();
         results
     }
@@ -354,31 +350,110 @@ impl Sqlite {
         role_prompt: String,
         tool_list: String,
         ref_recent_conversation: u16,
+        provider_id: String,
+        model: String,
     ) -> Result<Agent, rusqlite::Error> {
+        self.conn.query_row(
+            &format!(
+                "INSERT INTO agents (name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation, provider_id, model)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULLIF(?7, ''), NULLIF(?8, ''))
+                RETURNING {AGENT_COLUMNS}"
+            ),
+            params![name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation, provider_id, model],
+            agent_from_row,
+        )
+    }
+
+    pub fn update_agent(
+        &self,
+        id: u16,
+        name: String,
+        has_workspace: u16,
+        mode: u16,
+        role_prompt: String,
+        tool_list: String,
+        ref_recent_conversation: u16,
+        provider_id: String,
+        model: String,
+    ) -> Result<Agent, rusqlite::Error> {
+        self.conn.query_row(
+            &format!(
+                "UPDATE agents SET name = ?2, has_workspace = ?3, mode = ?4, role_prompt = ?5, tool_list = ?6,
+                    ref_recent_conversation = ?7, provider_id = NULLIF(?8, ''), model = NULLIF(?9, '')
+                WHERE id = ?1
+                RETURNING {AGENT_COLUMNS}"
+            ),
+            params![id, name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation, provider_id, model],
+            agent_from_row,
+        )
+    }
+
+    /// (チャット返答の処理済み speech id, ワークスペース更新の処理済み speech id)。
+    /// 進捗が未記録のノート（旧バージョンで処理したノート）は is_done_with_agent から推定する。
+    pub fn select_agent_progress(&self, note_id: u64, agent_id: u16) -> Result<(i64, i64), rusqlite::Error> {
+        let saved = self
+            .conn
+            .query_row(
+                "SELECT last_chat_speech_id, last_workspace_speech_id FROM agent_progress WHERE note_id = ?1 AND agent_id = ?2",
+                params![note_id, agent_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some(progress) = saved {
+            return Ok(progress);
+        }
+        let done: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM speeches WHERE note_id = ?1 AND model = 'whisper' AND is_done_with_agent = 1",
+            params![note_id],
+            |row| row.get(0),
+        )?;
+        Ok((done, done))
+    }
+
+    pub fn save_agent_progress(&self, note_id: u64, agent_id: u16, chat: i64, workspace: i64) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "INSERT INTO agent_progress (note_id, agent_id, last_chat_speech_id, last_workspace_speech_id)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(note_id, agent_id) DO UPDATE SET
+                last_chat_speech_id = MAX(last_chat_speech_id, excluded.last_chat_speech_id),
+                last_workspace_speech_id = MAX(last_workspace_speech_id, excluded.last_workspace_speech_id)",
+            params![note_id, agent_id, chat, workspace],
+        )?;
+        Ok(())
+    }
+
+    /// 精緻化（whisper）済みで、指定 id より後の発言を古い順に返す。
+    pub fn select_whisper_after(&self, note_id: u64, after_id: i64, limit: u32) -> Result<Vec<WhisperContent>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "
-            INSERT INTO agents (name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation) 
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            RETURNING id, name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation
-        ",
+            "SELECT id, COALESCE(content, '') FROM speeches WHERE model = 'whisper' AND note_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
         )?;
+        let results = stmt
+            .query_map(params![note_id, after_id, limit], |row| {
+                Ok(WhisperContent { id: row.get(0)?, content: row.get(1)? })
+            })?
+            .collect();
+        results
+    }
 
-        let agent = stmt.query_row(
-            rusqlite::params![name, has_workspace, mode, role_prompt, tool_list, ref_recent_conversation],
-            |row| {
-                Ok(Agent {
-                    id: row.get_unwrap(0),
-                    name: row.get_unwrap(1),
-                    has_workspace: row.get_unwrap(2),
-                    mode: row.get_unwrap(3),
-                    role_prompt: row.get_unwrap(4),
-                    tool_list: row.get_unwrap(5),
-                    ref_recent_conversation: row.get_unwrap(6),
-                })
-            },
+    /// 指定 id 以前の精緻化済み発言を新しい順に最大 limit 件返す（会話履歴用）。
+    pub fn select_whisper_until(&self, note_id: u64, until_id: i64, limit: u32) -> Result<Vec<WhisperContent>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(content, '') FROM speeches WHERE model = 'whisper' AND note_id = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3",
         )?;
+        let results = stmt
+            .query_map(params![note_id, until_id, limit], |row| {
+                Ok(WhisperContent { id: row.get(0)?, content: row.get(1)? })
+            })?
+            .collect();
+        results
+    }
 
-        Ok(agent)
+    pub fn mark_speeches_agent_done(&self, note_id: u64, until_id: i64) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE speeches SET is_done_with_agent = 1 WHERE note_id = ?1 AND model = 'whisper' AND id <= ?2 AND is_done_with_agent = 0",
+            params![note_id, until_id],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_agent_workspace(
@@ -616,21 +691,6 @@ impl Sqlite {
             });
     }
 
-    pub fn select_whisper_with_no_agent(
-        &self,
-        note_id: u64,
-    ) -> Result<WhisperContent, rusqlite::Error> {
-        return self.conn
-            .query_row("SELECT id, content FROM speeches WHERE model = \"whisper\" AND is_done_with_agent = 0 AND note_id = ?1 ORDER BY created_at_unixtime ASC LIMIT 1", 
-            params![note_id],
-            |row| {
-                Ok(WhisperContent {
-                    id: row.get_unwrap(0),
-                    content: row.get_unwrap(1),
-                })
-            });
-    }
-
     pub fn select_speech_with_no_emotion(
         &self,
         note_id: u64,
@@ -645,14 +705,6 @@ impl Sqlite {
                     wav: row.get_unwrap(2),
                 })
             });
-    }
-
-    pub fn update_speech_agent_done(&self, speech_id: u16) -> Result<(), rusqlite::Error> {
-        self.conn.execute(
-            "UPDATE speeches SET is_done_with_agent = 1 WHERE id = ?1",
-            params![speech_id],
-        )?;
-        Ok(())
     }
 
     pub fn update_speech_emotion_done(&self, speech_id: u16, emotion_id: u16) -> Result<(), rusqlite::Error> {

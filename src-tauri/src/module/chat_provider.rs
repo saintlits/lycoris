@@ -11,6 +11,8 @@ const SETTING: &str = "settingChatProviders";
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1/";
 const CLAUDE_BASE_URL: &str = "https://api.anthropic.com/v1/";
 const CLAUDE_VERSION: &str = "2023-06-01";
+/// エージェントが全体設定ではなく OpenAI を明示的に使う場合のプロバイダー ID
+pub const OPENAI_PROVIDER_ID: &str = "openai";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -79,25 +81,44 @@ pub struct ChatProvider {
     model: Option<String>,
     kind: ProviderKind,
     thinking: Thinking,
+    custom: bool,
 }
 
 impl ChatProvider {
     pub fn load(sqlite: &Sqlite, openai_key: String) -> Result<Self, String> {
+        Self::load_for(sqlite, openai_key, "", "")
+    }
+
+    /// `provider_id` が空なら全体設定のプロバイダー、`OPENAI_PROVIDER_ID` なら OpenAI、
+    /// それ以外はそのカスタムプロバイダーを使う。`model` が空でなければモデルを上書きする。
+    pub fn load_for(
+        sqlite: &Sqlite,
+        openai_key: String,
+        provider_id: &str,
+        model: &str,
+    ) -> Result<Self, String> {
         let settings = sqlite.read_setting(SETTING).map_err(|e| e.to_string())?;
         let settings: ProviderSettings =
             serde_json::from_str(&settings).map_err(|e| e.to_string())?;
-        if let Some(active_id) = settings.active_id {
+        let model = Some(model.trim()).filter(|m| !m.is_empty());
+        let target = match provider_id.trim() {
+            "" => settings.active_id.clone(),
+            OPENAI_PROVIDER_ID => None,
+            id => Some(id.to_string()),
+        };
+        if let Some(target) = target {
             let custom = settings
                 .providers
                 .into_iter()
-                .find(|p| p.id == active_id)
+                .find(|p| p.id == target)
                 .ok_or("利用するプロバイダーを選び直してください。")?;
             return Ok(Self {
                 endpoint: provider_endpoint(custom.kind, &custom.base_url)?,
                 api_key: custom.api_key,
-                model: Some(custom.model),
+                model: Some(model.map(str::to_string).unwrap_or(custom.model)),
                 kind: custom.kind,
                 thinking: custom.thinking,
+                custom: true,
             });
         }
 
@@ -106,14 +127,15 @@ impl ChatProvider {
                 Url::parse(OPENAI_BASE_URL).expect("valid OpenAI base URL"),
             ),
             api_key: openai_key,
-            model: None,
+            model: model.map(str::to_string),
             kind: ProviderKind::OpenAiCompatible,
             thinking: Thinking::Default,
+            custom: false,
         })
     }
 
     pub fn is_custom(&self) -> bool {
-        self.model.is_some()
+        self.custom
     }
 
     pub fn model<'a>(&'a self, openai_model: &'a str) -> &'a str {
@@ -142,7 +164,7 @@ impl ChatProvider {
         };
         let request = if self.kind == ProviderKind::Claude {
             claude_auth(client.post(base_url.join("messages")?), &self.api_key)
-                .json(&claude_body(&body)?)
+                .json(&with_prompt_cache(claude_body(&body)?))
         } else {
             if let Some(kwargs) = self.thinking.template_kwargs() {
                 body["chat_template_kwargs"] = kwargs;
@@ -227,6 +249,19 @@ fn claude_body(body: &Value) -> Result<Value, &'static str> {
         request["output_config"] = json!({ "format": { "type": "json_schema", "schema": schema } });
     }
     Ok(request)
+}
+
+/// システムプロンプトに cache_control を付け、同じ前置きの繰り返し送信をキャッシュ読み取りにする。
+/// 最小キャッシュ長に満たない場合は API 側で無視されるだけなので常に付けてよい。
+fn with_prompt_cache(mut request: Value) -> Value {
+    if let Some(system) = request["system"].as_str().map(str::to_string) {
+        request["system"] = json!([{
+            "type": "text",
+            "text": system,
+            "cache_control": { "type": "ephemeral" }
+        }]);
+    }
+    request
 }
 
 fn claude_auth(request: RequestBuilder, api_key: &str) -> RequestBuilder {
@@ -400,6 +435,15 @@ mod tests {
             })
         );
         assert_eq!(request["output_config"]["format"]["schema"], schema);
+    }
+
+    #[test]
+    fn prompt_cache_marks_system_block() {
+        let request = with_prompt_cache(json!({ "system": "instructions", "messages": [] }));
+        assert_eq!(request["system"][0]["text"], "instructions");
+        assert_eq!(request["system"][0]["cache_control"]["type"], "ephemeral");
+        let request = with_prompt_cache(json!({ "messages": [] }));
+        assert!(request.get("system").is_none());
     }
 
     #[test]

@@ -1,16 +1,29 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronRight } from "../atoms/ChevronRight";
 import { ChevronDown } from "../atoms/ChevronDown";
+import { useRecoilValue } from "recoil";
 import { Agent } from "../../type/Agent.type";
+import { chatProvidersState } from "../../store/atoms/chatProvidersState";
+import { OPENAI_PROVIDER_ID } from "./SettingAgentForm";
 
 type SettingAgentsProps = {
     agents: Agent[]
+    selectedAgents: string[]
     addSelectedAgents: (agentName: string) => void
     deleteSelectedAgents: (agentName: string) => void
+    editAgent: (agent: Agent) => void
 }
 
 const SettingAgents = (props: SettingAgentsProps): JSX.Element => {
-    const { agents, addSelectedAgents, deleteSelectedAgents } = props
+    const { agents, selectedAgents, addSelectedAgents, deleteSelectedAgents, editAgent } = props
+    const providers = useRecoilValue(chatProvidersState)
+    const providerLabel = (agent: Agent) => {
+        if (agent.provider_id === "") return "全体設定に従う"
+        const name = agent.provider_id === OPENAI_PROVIDER_ID
+            ? "OpenAI"
+            : providers?.providers.find(p => p.id === agent.provider_id)?.name ?? "削除されたプロバイダー"
+        return `${name} / ${agent.model || "既定のモデル"}`
+    }
     const sortedAgentNames = useMemo(() => [...agents.map(agent => agent.name)].sort(), [agents])
     const [openDescription, setOpenDescription] = useState("")
 
@@ -24,10 +37,10 @@ const SettingAgents = (props: SettingAgentsProps): JSX.Element => {
 
     return (
         <div>
-            {sortedAgentNames.map((agentName, index) => (
-                <div key={`${agentName}_${index}`}>
+            {sortedAgentNames.map((agentName) => (
+                <div key={agentName}>
                     <div className="flex items-center">
-                        <input type="checkbox" className="checkbox" onChange={(e) => {
+                        <input type="checkbox" className="checkbox" checked={selectedAgents.includes(agentName)} onChange={(e) => {
                             if (e.target.checked) {
                                 addSelectedAgents(agentName)
                             } else {
@@ -81,6 +94,15 @@ const SettingAgents = (props: SettingAgentsProps): JSX.Element => {
                                             <div className="text-sm">
                                                 <p>{t.ref_recent_conversation === 0 ? "無効" : "有効"}</p>
                                             </div>
+                                        </div>
+                                        <div>
+                                            <div className="mb-2 font-bold border-b border-neutral-300 pb-2">プロバイダー / モデル</div>
+                                            <div className="text-sm">
+                                                <p className="break-all">{providerLabel(t)}</p>
+                                            </div>
+                                        </div>
+                                        <div className="flex justify-end">
+                                            <button className="btn btn-sm text-primary bg-base-100 border border-solid border-neutral-300" onClick={() => editAgent(t)}>編集</button>
                                         </div>
                                     </div>
                                 ))}

@@ -806,6 +806,8 @@ fn insert_agent_command(
     role_prompt: String,
     tool_list: String,
     ref_recent_conversation: u16,
+    provider_id: Option<String>,
+    model: Option<String>,
     app_handle: AppHandle,
 ) -> Result<Agent, String> {
     let sqlite = Sqlite::new(app_handle);
@@ -817,6 +819,37 @@ fn insert_agent_command(
             role_prompt,
             tool_list,
             ref_recent_conversation,
+            provider_id.unwrap_or_default(),
+            model.unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_agent_command(
+    id: u16,
+    name: String,
+    has_workspace: u16,
+    mode: u16,
+    role_prompt: String,
+    tool_list: String,
+    ref_recent_conversation: u16,
+    provider_id: Option<String>,
+    model: Option<String>,
+    app_handle: AppHandle,
+) -> Result<Agent, String> {
+    let sqlite = Sqlite::new(app_handle);
+    sqlite
+        .update_agent(
+            id,
+            name,
+            has_workspace,
+            mode,
+            role_prompt,
+            tool_list,
+            ref_recent_conversation,
+            provider_id.unwrap_or_default(),
+            model.unwrap_or_default(),
         )
         .map_err(|e| e.to_string())
 }
@@ -904,6 +937,12 @@ fn main() {
                             version: 3,
                             description: "add action context and recording quality",
                             sql: include_str!("../migrations/003.sql"),
+                            kind: MigrationKind::Up,
+                        },
+                        Migration {
+                            version: 4,
+                            description: "add per-agent provider and agent progress",
+                            sql: include_str!("../migrations/004.sql"),
                             kind: MigrationKind::Up,
                         },
                     ],
@@ -1012,6 +1051,7 @@ fn main() {
             send_slack_message_command,
             send_discord_message_command,
             insert_agent_command,
+            update_agent_command,
             select_all_agents_command,
             delete_agents_command,
             execute_agent_command,

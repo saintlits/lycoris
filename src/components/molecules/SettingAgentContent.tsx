@@ -1,19 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSetRecoilState } from "recoil";
+import { agentSelectedState } from "../../store/atoms/agentSelectedState";
 import { SettingAgents } from "./SettingAgents"
 import { invoke } from "@tauri-apps/api/core";
 import { Agent } from "../../type/Agent.type";
 import { SettingAgentAddButton } from "./SettingAgentAddButton";
+import { SettingAgentForm, SettingAgentFormHandle, toAgent } from "./SettingAgentForm";
 
 const SettingAgentContent = (): JSX.Element => {
     const [agents, setAgents] = useState<Agent[]>([]);
     useEffect(() => {
         invoke('select_all_agents_command').then((value: unknown) => {
-            const agents = value as Agent[];
-            setAgents(agents);
+            setAgents((value as Parameters<typeof toAgent>[0][]).map(toAgent));
         });
     }, [setAgents]);
-    const addAgent = (agent: Agent) => {
-        setAgents(prev => [...prev, agent]);
+    const formRef = useRef<SettingAgentFormHandle>(null);
+    const setSelectedNoteAgents = useSetRecoilState(agentSelectedState);
+    const onSaved = (agent: Agent, isNew: boolean) => {
+        if (isNew) {
+            setAgents(prev => [...prev, agent]);
+            return;
+        }
+        const previous = agents.find(a => a.id === agent.id);
+        setAgents(prev => prev.map(a => a.id === agent.id ? agent : a));
+        if (previous && previous.name !== agent.name) {
+            setSelectedAgents(prev => prev.map(n => n === previous.name ? agent.name : n));
+            setSelectedNoteAgents(prev => prev.map(n => n === previous.name ? agent.name : n));
+        }
     }
     const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
     const addSelectedAgents = (agentName: string) => {
@@ -26,7 +39,7 @@ const SettingAgentContent = (): JSX.Element => {
     return (
         <div>
             <div className="flex items-center">
-                <SettingAgentAddButton addAgent={addAgent} agents={agents} />
+                <SettingAgentAddButton onClick={() => formRef.current?.open()} />
                 <div>
                     {selectedAgents.length > 0 && (
                         <button
@@ -47,8 +60,9 @@ const SettingAgentContent = (): JSX.Element => {
                 </div>
             </div>
             <div className="mt-4">
-                <SettingAgents agents={agents} addSelectedAgents={addSelectedAgents} deleteSelectedAgents={deleteSelectedAgents} />
+                <SettingAgents agents={agents} selectedAgents={selectedAgents} addSelectedAgents={addSelectedAgents} deleteSelectedAgents={deleteSelectedAgents} editAgent={agent => formRef.current?.open(agent)} />
             </div>
+            <SettingAgentForm ref={formRef} agents={agents} onSaved={onSaved} />
         </div>
     )
 }

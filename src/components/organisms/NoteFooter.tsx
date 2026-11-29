@@ -7,7 +7,7 @@ import { ActionSet } from '../molecules/ActionSet'
 import { settingKeyState } from '../../store/atoms/settingKeyState'
 import { speechFilterState } from '../../store/atoms/speechFilterState'
 import { actionState } from '../../store/atoms/actionState'
-import { SettingModel } from '../molecules/SettingModel'
+import { ChatModelPicker } from '../molecules/ChatModelPicker'
 import { activeCustomProviderState, chatAvailableState } from '../../store/atoms/chatProvidersState'
 
 type NoteFooterProps = {
@@ -39,8 +39,6 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
     const actionContext = useRecoilValue(speechFilterState)
     const selectedAction = useRecoilValue(actionState)
     const targetAction = selectedAction === "ツール" && !allowTools ? "チャット" : selectedAction
-    const settingKey = useRecoilValue(settingKeyState("settingModel"))
-    const dialogRef = useRef<HTMLDialogElement>(null)
     const update = (type: "memo" | "action", action_type?: "chat" | "suggest" | "tool") => {
         if (type === "memo") {
             if (inputValue.trim() === "") {
@@ -217,41 +215,7 @@ const NoteFooter = (props: NoteFooterProps): JSX.Element => {
                         参照範囲 {actionContext ? actionContextLabels[actionContext] : "全て"}
                     </p>
                     <ActionSet allowTools={allowTools} />
-                    {targetAction === "チャット" &&
-                        <div className="flex items-center absolute right-2 bottom-2 bg-base-100 border border-base-200 rounded-lg px-[3px] py-[2px] text-black/60 text-xs hover:shadow-inner shadow-sm cursor-pointer"
-                            onClick={((e) => {
-                                e.stopPropagation();
-                                if (!customProvider) dialogRef.current?.showModal();
-                            })}>
-                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor" className="size-3">
-                                <path d="M6.5 2.25a.75.75 0 0 0-1.5 0v3a.75.75 0 0 0 1.5 0V4.5h6.75a.75.75 0 0 0 0-1.5H6.5v-.75ZM11 6.5a.75.75 0 0 0-1.5 0v3a.75.75 0 0 0 1.5 0v-.75h2.25a.75.75 0 0 0 0-1.5H11V6.5ZM5.75 10a.75.75 0 0 1 .75.75v.75h6.75a.75.75 0 0 1 0 1.5H6.5v.75a.75.75 0 0 1-1.5 0v-3a.75.75 0 0 1 .75-.75ZM2.75 7.25H8.5v1.5H2.75a.75.75 0 0 1 0-1.5ZM4 3H2.75a.75.75 0 0 0 0 1.5H4V3ZM2.75 11.5H4V13H2.75a.75.75 0 0 1 0-1.5Z" />
-                            </svg>
-                            {customProvider
-                                ? <span className="ml-1 max-w-40 truncate" title={customProvider.model}>{customProvider.model}</span>
-                                : <button className="ml-1">{settingKey}</button>}
-                            <dialog
-                                ref={dialogRef}
-                                className="modal cursor-default"
-                                onClick={e => {
-                                    e.stopPropagation();
-                                    if (e.target === dialogRef.current) {
-                                        dialogRef.current?.close();
-                                    }
-                                }}
-                            >
-                                <div className="modal-box w-[320px]">
-                                    <h3 className="font-bold text-lg">チャット利用モデルの変更</h3>
-                                    <div className="mt-6 flex justify-end">
-                                        <SettingModel />
-                                    </div>
-                                    <div className="modal-action">
-                                        <form method="dialog">
-                                            <button className="btn">OK</button>
-                                        </form>
-                                    </div>
-                                </div>
-                            </dialog>
-                        </div>}
+                    <ChatModelPicker action={targetAction} />
                 </div>
             }
         </div>
