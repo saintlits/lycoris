@@ -6,6 +6,7 @@ use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 const LOGIN_REQUIRED: &str =
     "ターミナルで claude auth login を実行し、有料の Claude アカウントでログインしてください。";
+const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
 
 fn executable() -> Result<PathBuf, String> {
     which::which("claude")
@@ -120,12 +121,7 @@ pub async fn complete_text(request: Value) -> Result<String, String> {
         "--verbose",
     ]);
     command.arg(format!("--model={model}"));
-    if let Some(system) = request["system"].as_str() {
-        let path = work_dir.path().join("system.txt");
-        fs::write(&path, system)
-            .map_err(|e| format!("Claude Code 用の指示ファイルを作成できませんでした。{e}"))?;
-        command.arg("--append-system-prompt-file").arg(path);
-    }
+    set_system_prompt(&mut command, &request, work_dir.path())?;
     if let Some(schema) = schema {
         command.arg(format!("--json-schema={schema}"));
     }
@@ -153,6 +149,23 @@ pub async fn complete_text(request: Value) -> Result<String, String> {
     let result = read_result(&output.stdout, output.status.success(), schema.is_some())?;
     written.map_err(|e| format!("Claude Code に入力を送れませんでした。{e}"))?;
     Ok(result)
+}
+
+fn set_system_prompt(
+    command: &mut Command,
+    request: &Value,
+    work_dir: &std::path::Path,
+) -> Result<(), String> {
+    let system = request["system"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(DEFAULT_SYSTEM_PROMPT);
+    let path = work_dir.join("system.txt");
+    fs::write(&path, system)
+        .map_err(|e| format!("Claude Code 用の指示ファイルを作成できませんでした。{e}"))?;
+    // Replace the Claude Code agent prompt while preserving the application's instructions.
+    command.arg("--system-prompt-file").arg(path);
+    Ok(())
 }
 
 fn stdin_message(request: &Value) -> Result<String, String> {
@@ -231,6 +244,34 @@ fn read_result(stdout: &[u8], success: bool, structured: bool) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaces_default_prompt_and_preserves_application_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new("claude");
+        let system = "日本語で簡潔に回答してください。";
+        set_system_prompt(&mut command, &json!({"system": system}), dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("system.txt")).unwrap(),
+            system
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(args[0], "--system-prompt-file");
+        assert_eq!(args[1], dir.path().join("system.txt"));
+    }
+
+    #[test]
+    fn supplies_nonempty_default_for_missing_or_blank_system_prompt() {
+        for request in [json!({}), json!({"system": "  \n"})] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = Command::new("claude");
+            set_system_prompt(&mut command, &request, dir.path()).unwrap();
+            assert_eq!(
+                fs::read_to_string(dir.path().join("system.txt")).unwrap(),
+                DEFAULT_SYSTEM_PROMPT
+            );
+        }
+    }
 
     #[test]
     fn accepts_pro_login_and_rejects_other_credentials() {

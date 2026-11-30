@@ -86,6 +86,12 @@ if [[ "$node_major" != 20 ]]; then
 fi
 [[ -d node_modules ]] || { log "yarn install"; yarn install --frozen-lockfile; }
 
+# sherpa-rs-sys copies native libraries into <profile>/deps, but recent Cargo
+# versions do not necessarily create that directory before its build script runs.
+target_dir="${CARGO_TARGET_DIR:-$ROOT/src-tauri/target}"
+[[ "$target_dir" = /* ]] || target_dir="$ROOT/$target_dir"
+mkdir -p "$target_dir/$target/release/deps" "$target_dir/release/deps"
+
 log "tauri build ($target)"
 # CI=true: bundle_dmg.sh に --skip-jenkins を渡し、Finder の AppleScript 操作を省く
 #          (非対話環境やオートメーション未許可だと DMG 作成が失敗するため)
@@ -96,7 +102,7 @@ env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID -u APPLE_API_KEY -u APPLE_API
     CI=true \
     yarn tauri build --target "$target"
 
-bundle_dir="$ROOT/src-tauri/target/$target/release/bundle"
+bundle_dir="$target_dir/$target/release/bundle"
 app="$bundle_dir/macos/Lycoris.app"
 dmg="$(ls -t "$bundle_dir"/dmg/*.dmg 2>/dev/null | head -1 || true)"
 [[ -d "$app" ]] || die "$app が見つかりません"
